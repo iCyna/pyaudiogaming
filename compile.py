@@ -367,17 +367,26 @@ def preflight_check(project, data=(), target_os=None, extra_reqs=(), test_run=Fa
 	return True
 
 
-def _resolve_worker_count(workers=None):
-	"""Return a balanced worker count (~50% CPU, capped at 4 by default) so builds stay fast without freezing the PC."""
-	cpu_total = os.cpu_count() or 4
-	if workers is not None and str(workers).strip().lower() not in ("", "none", "null", "auto"):
-		try:
-			val = int(workers)
-			if val > 0:
-				return max(1, min(val, cpu_total))
-		except (TypeError, ValueError):
-			pass
-	return max(1, min(cpu_total // 2, 4))
+def _resolve_worker_count(workers=None, task_count=None, memory_per_task_mb=512):
+	"""Return a hardware-safe worker count based on host CPU & free RAM via pyaudiogaming.worker."""
+	try:
+		from pyaudiogaming import worker as _pyag_worker
+		return _pyag_worker.recommended_workers(
+			task_count=task_count,
+			requested=workers,
+			memory_per_task_mb=memory_per_task_mb,
+			max_cap=4,
+		)
+	except Exception:
+		cpu_total = os.cpu_count() or 4
+		if workers is not None and str(workers).strip().lower() not in ("", "none", "null", "auto"):
+			try:
+				val = int(workers)
+				if val > 0:
+					return max(1, min(val, cpu_total))
+			except (TypeError, ValueError):
+				pass
+		return max(1, min(cpu_total // 2, 4))
 
 
 class _TeeStream:
@@ -564,7 +573,7 @@ def _normalize_abis(arch=None):
 	return abis
 
 
-def _collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir):
+def _collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir, extra_lib_specs=(), ignore_missing_libs=False):
 	if staging_native_dir.exists():
 		shutil.rmtree(staging_native_dir)
 	staging_native_dir.mkdir(parents=True, exist_ok=True)
@@ -589,6 +598,17 @@ def _collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir
 				lib_fname = fname if fname.startswith("lib") else f"lib{fname}"
 				shutil.copy2(so_file, target_jni / lib_fname)
 				copied_files.add(lib_fname)
+
+		if extra_lib_specs:
+			extra_libs = _discover_extra_libs(extra_lib_specs, app_root, "android", abi, ignore_missing=ignore_missing_libs)
+			names_log = []
+			for so_file, out_name in extra_libs:
+				lib_fname = out_name if out_name.startswith("lib") else f"lib{out_name}"
+				shutil.copy2(so_file, target_jni / lib_fname)
+				copied_files.add(lib_fname)
+				names_log.append(f"{so_file.name}->{lib_fname}" if so_file.name != lib_fname else lib_fname)
+			if extra_libs:
+				print(f"[BeeWare] Bundled {len(extra_libs)} extra .so via -L for {abi}: {', '.join(names_log)}")
 
 		for required in ("libbass.so", "libbassmix.so", "libbass_fx.so"):
 			if required not in copied_files:
@@ -1543,7 +1563,7 @@ def _is_ignored_app_dir(item_path, root_path):
 	return False
 
 
-def prepare_android(project, name, data=(), arch=None, extra_reqs=(), workers=None, error_mode=1):
+def prepare_android(project, name, data=(), arch=None, extra_reqs=(), workers=None, error_mode=1, find_lib_specs=(), ignore_missing_libs=False):
 	err_mode = _normalize_error_mode(error_mode)
 	entry = Path(str(project) + ".py").resolve()
 	if not entry.is_file():
@@ -1619,7 +1639,7 @@ def prepare_android(project, name, data=(), arch=None, extra_reqs=(), workers=No
 
 	staging_native_dir = workspace / "native_libs"
 	package_lib_dir = package / "lib"
-	_collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir)
+	_collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir, extra_lib_specs=find_lib_specs, ignore_missing_libs=ignore_missing_libs)
 
 	native_mods = _compile_cython_android_modules(app_src, abis, staging_native_dir, workers=workers)
 	vault_mode, vault_key = _pack_android_sources(app_src, abis, staging_native_dir, native_mods=native_mods)
@@ -1907,11 +1927,12 @@ build_gradle_dependencies = [
 
 
 def build_android(project, name, data=(), arch=None, args=(), prepare_only=False, rename_file=None, out_dir=None, workers=None, error_mode=1):
-	extra_reqs = [a for a in (args or ()) if not str(a).startswith("-")]
-	clean_rebuild = "--clean" in (args or ()) or "--clean" in sys.argv
+	cleaned_args, find_lib_specs, ignore_missing_libs = _extract_find_libs_args(args)
+	extra_reqs = [a for a in cleaned_args if not str(a).startswith("-")]
+	clean_rebuild = "--clean" in cleaned_args or "--clean" in sys.argv
 
 	workspace, slug, abis, staging_native_dir, app_root = prepare_android(
-		project, name, data, arch, extra_reqs=extra_reqs, workers=workers, error_mode=error_mode
+		project, name, data, arch, extra_reqs=extra_reqs, workers=workers, error_mode=error_mode, find_lib_specs=find_lib_specs, ignore_missing_libs=ignore_missing_libs
 	)
 	print(f"[BeeWare] Android workspace prepared: {workspace}")
 	print(f"[BeeWare] Portable Toolchain location: {PORTABLE_HOME}")
@@ -2054,7 +2075,7 @@ def _prepare_beeware_native_libs(package_dir, target_os, arch=None):
 						shutil.copy2(os.path.join(root_dir, fname), t_sub / fname)
 
 
-def prepare_beeware(project, name, target_os, data=(), arch=None, extra_reqs=(), error_mode=1):
+def prepare_beeware(project, name, target_os, data=(), arch=None, extra_reqs=(), error_mode=1, find_lib_specs=(), ignore_missing_libs=False):
 	"""Chuẩn bị workspace Briefcase hoàn chỉnh cho iOS, macOS, Linux, Windows hoặc Web."""
 	err_mode = _normalize_error_mode(error_mode)
 	target_os = target_os.lower().strip()
@@ -2092,6 +2113,9 @@ def prepare_beeware(project, name, target_os, data=(), arch=None, extra_reqs=(),
 			shutil.copytree(src_folder, package / folder, dirs_exist_ok=True, ignore=ignore_fn)
 
 	_prepare_beeware_native_libs(package, target_os, arch)
+	if find_lib_specs and target_os != "web":
+		extra_libs = _discover_extra_libs(find_lib_specs, entry.parent, target_os, arch, ignore_missing=ignore_missing_libs)
+		_copy_extra_libs_to_dir(extra_libs, package, target_os, arch, label=f"BeeWare:{target_os}")
 
 	# 2. Copy user project scripts & packages
 	app_root = entry.parent
@@ -2345,12 +2369,13 @@ def build_beeware(project, name, target_os, data=(), arch=None, args=(), prepare
 		raise ValueError(f"Unsupported BeeWare target platform: {target_os}")
 
 	host_os = sys_checker.get_platform()["os"].lower()
-	extra_reqs = [a for a in (args or ()) if not str(a).startswith("-")]
-	clean_rebuild = "--clean" in (args or ()) or "--clean" in sys.argv
-	use_docker = "--docker" in (args or ()) or "--use-docker" in (args or ())
+	cleaned_args, find_lib_specs, ignore_missing_libs = _extract_find_libs_args(args)
+	extra_reqs = [a for a in cleaned_args if not str(a).startswith("-")]
+	clean_rebuild = "--clean" in cleaned_args or "--clean" in sys.argv
+	use_docker = "--docker" in cleaned_args or "--use-docker" in cleaned_args
 
 	workspace, slug, app_root = prepare_beeware(
-		project, name, target_os, data=data, arch=arch, extra_reqs=extra_reqs, error_mode=error_mode
+		project, name, target_os, data=data, arch=arch, extra_reqs=extra_reqs, error_mode=error_mode, find_lib_specs=find_lib_specs, ignore_missing_libs=ignore_missing_libs
 	)
 	print(f"[BeeWare:{bw_plat}] Workspace prepared: {workspace}")
 
@@ -2552,6 +2577,367 @@ def copy_platform_libs(src_root, dst_root, target_os, arch_override=None):
 				for file in files:
 					if file.lower().endswith(ext):
 						shutil.copy2(os.path.join(root, file), os.path.join(target_sub, file))
+
+
+_FIND_LIBS_FLAGS = ("-l", "--libs", "--lib", "--find-libs", "--find_libs", "--find-lib", "--find_lib", "--add-libs", "--add_libs", "--add-lib", "--add_lib")
+_IGNORE_MISSING_LIBS_FLAGS = ("-il", "--ignore-libs", "--ignore-missing-libs", "--ignore_missing_libs", "--skip-missing-libs", "--skip_missing_libs", "--allow-missing-libs", "--optional-libs")
+_ADDITIVE_CONFIG_KEYS = {"args_compile", "data", "preserve_user_files"}
+_SCOPED_KEY_RE = re.compile(r"^([a-zA-Z0-9_]+)\s*&\s*\[(.*)\]$")
+
+
+def _split_lib_spec(spec):
+	"""Split 'path:outname' while preserving Windows drive letters like 'C:\\foo\\bar.dll'."""
+	s = str(spec or "").strip().strip("'\"")
+	colon_idx = s.rfind(":")
+	if colon_idx > 1:
+		cand_out = s[colon_idx + 1:].strip()
+		if cand_out and "/" not in cand_out and "\\" not in cand_out:
+			return s[:colon_idx].strip(), cand_out
+	return s, None
+
+
+def _normalize_bundled_lib_name(src_path, target_os, custom_name=None):
+	"""Normalize output library filename across OSes.
+	- If custom_name == 'keep': keep exact original filename.
+	- If custom_name is given (e.g. '-L=libs:test'): produce 'test.dll' / 'libtest.so' / 'libtest.dylib'.
+	- Otherwise: automatically strip '(...)' / '[...]' OS/arch tags (e.g. 'libtest(android_arm64_v8a).so' -> 'libtest.so')."""
+	norm_os = _normalize_os_token(target_os)
+	ext_map = {"windows": ".dll", "linux": ".so", "android": ".so", "macos": ".dylib", "ios": ".dylib"}
+	ext = ext_map.get(norm_os, Path(src_path).suffix)
+	orig_name = Path(src_path).name
+
+	if custom_name:
+		if custom_name.lower() == "keep":
+			out = orig_name
+		else:
+			stem = custom_name
+			for suf in (".dll", ".so", ".dylib"):
+				if stem.lower().endswith(suf):
+					stem = stem[:-len(suf)]
+					break
+			if norm_os in ("android", "linux", "macos", "ios") and not stem.startswith("lib"):
+				stem = f"lib{stem}"
+			out = f"{stem}{ext}"
+	else:
+		# Strip parenthesized/bracketed tags like (android_arm64_v8a), [win64], (64)
+		m_so = re.search(r"(\.so(?:\.\d+)*)$", orig_name, re.IGNORECASE)
+		if m_so:
+			suf = m_so.group(1)
+			stem = orig_name[:-len(suf)]
+		else:
+			stem, suf = os.path.splitext(orig_name)
+		cleaned_stem = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", stem).strip(" _-.")
+		out = f"{cleaned_stem or stem}{suf or ext}"
+		if norm_os == "android" and not out.startswith("lib"):
+			out = f"lib{out}"
+	return out
+
+
+def _extract_find_libs_args(args_list):
+	"""Extract -L / --libs / --find-libs[=path[:outname]] and -IL / --ignore-libs flags from compiler args.
+	Returns (cleaned_args, find_lib_specs, ignore_missing_libs)."""
+	cleaned = []
+	specs = []
+	ignore_missing = False
+	items = list(args_list) if isinstance(args_list, (list, tuple)) else ([str(args_list)] if args_list else [])
+	i = 0
+	while i < len(items):
+		raw = str(items[i]).strip()
+		low = raw.lower()
+		if low in _IGNORE_MISSING_LIBS_FLAGS:
+			ignore_missing = True
+			i += 1
+			continue
+		matched = False
+		for flg in _FIND_LIBS_FLAGS:
+			# Avoid hijacking GCC '-L/usr/lib' unless exact '-L' or '-L=...'
+			if flg == "-l":
+				if raw in ("-L", "-l"):
+					matched = True
+					if i + 1 < len(items) and not str(items[i + 1]).strip().startswith("-"):
+						val = str(items[i + 1]).strip()
+						i += 1
+					else:
+						val = "auto"
+					for part in re.split(r"[;,]", val):
+						p = part.strip().strip("'\"")
+						if p:
+							specs.append(p)
+					break
+				if raw.startswith(("-L=", "-l=")):
+					matched = True
+					val = raw.split("=", 1)[1].strip() or "auto"
+					for part in re.split(r"[;,]", val):
+						p = part.strip().strip("'\"")
+						if p:
+							specs.append(p)
+					break
+				continue
+			if low == flg:
+				matched = True
+				if i + 1 < len(items) and not str(items[i + 1]).strip().startswith("-"):
+					val = str(items[i + 1]).strip()
+					i += 1
+				else:
+					val = "auto"
+				for part in re.split(r"[;,]", val):
+					p = part.strip().strip("'\"")
+					if p:
+						specs.append(p)
+				break
+			if low.startswith(flg + "="):
+				matched = True
+				val = raw.split("=", 1)[1].strip() or "auto"
+				for part in re.split(r"[;,]", val):
+					p = part.strip().strip("'\"")
+					if p:
+						specs.append(p)
+				break
+		if not matched:
+			cleaned.append(items[i])
+		i += 1
+	return cleaned, list(dict.fromkeys(specs)), ignore_missing
+
+
+def _is_any_native_lib_file(file_path):
+	name_low = Path(file_path).name.lower()
+	return (
+		name_low.endswith((".dll", ".so", ".dylib"))
+		or bool(re.search(r"\.so(\.\d+)+$", name_low))
+	)
+
+
+def _discover_extra_libs(find_lib_specs, app_root, target_os, arch=None, ignore_missing=False):
+	"""Inspect binary headers (PE / ELF / Mach-O) to pick ONLY native libraries actually matching
+	(target_os, target_arch), and compute unified output names.
+	Returns list of (src_path: Path, out_filename: str).
+	Raises RuntimeError by default if a -L / --find-libs spec has no supporting library for this OS/arch,
+	unless ignore_missing=True (-IL / --ignore-missing-libs)."""
+	if not find_lib_specs:
+		return []
+	app_root = Path(app_root).resolve()
+	norm_os = _normalize_os_token(target_os)
+	if isinstance(arch, (list, tuple)):
+		target_arch = arch[0] if arch else _default_arch_for_os(norm_os)
+	else:
+		target_arch = arch or _default_arch_for_os(norm_os)
+
+	all_found = []
+	seen_out_names = set()
+
+	def _collect_candidates_from_dir(dpath, bucket):
+		for root_dir, dir_names, file_names in os.walk(dpath):
+			dir_names[:] = [d for d in dir_names if d not in EXCLUDE_DIRS]
+			for fn in sorted(file_names):
+				fp = Path(root_dir) / fn
+				if _is_any_native_lib_file(fp):
+					bucket.append(fp.resolve())
+
+	for spec in find_lib_specs:
+		src_spec, custom_out = _split_lib_spec(spec)
+		if not src_spec:
+			continue
+		raw_candidates = []
+		if src_spec.lower() == "auto":
+			for cand_name in ("lib", "libs", "dlls", "native"):
+				cd = app_root / cand_name
+				if cd.is_dir():
+					_collect_candidates_from_dir(cd, raw_candidates)
+		elif any(ch in src_spec for ch in ("*", "?", "[")):
+			pat = src_spec if os.path.isabs(src_spec) else str(app_root / src_spec)
+			for m in sorted(glob.glob(pat, recursive=True)):
+				mp = Path(m)
+				if mp.is_file() and _is_any_native_lib_file(mp):
+					raw_candidates.append(mp.resolve())
+				elif mp.is_dir():
+					_collect_candidates_from_dir(mp, raw_candidates)
+		else:
+			cand = Path(src_spec) if Path(src_spec).is_absolute() else (app_root / src_spec)
+			if cand.is_file():
+				raw_candidates.append(cand.resolve())
+			elif cand.is_dir():
+				_collect_candidates_from_dir(cand, raw_candidates)
+
+		spec_matched = []
+		detected_summary = []
+		for fp in dict.fromkeys(raw_candidates):
+			targets = sys_checker.inspect_binary(fp)
+			if not targets:
+				continue
+			if sys_checker.binary_matches_target(fp, norm_os, target_arch):
+				out_name = _normalize_bundled_lib_name(fp, norm_os, custom_name=custom_out)
+				spec_matched.append((fp, out_name))
+				if out_name not in seen_out_names:
+					seen_out_names.add(out_name)
+					all_found.append((fp, out_name))
+			else:
+				desc = "/".join(sorted({f"{o}.{a}" for o, a in targets}))
+				detected_summary.append(f"{fp.name} ({desc})")
+
+		if not spec_matched:
+			extra_hint = f" Found incompatible binaries: {', '.join(detected_summary[:6])}" if detected_summary else " No native binaries found at path."
+			msg = (
+				f"[find-libs] No supporting library for this OS ({norm_os}/{target_arch or 'any'}) "
+				f"in -L='{spec}'.{extra_hint} "
+				f"Pass -IL (or --ignore-missing-libs) to skip."
+			)
+			if ignore_missing:
+				print(f"Warning: {msg}")
+			else:
+				raise RuntimeError(msg)
+
+	return all_found
+
+
+def _copy_extra_libs_to_dir(extra_libs, dst_root, target_os, arch=None, label="Compile"):
+	if not extra_libs:
+		return []
+	_, arch_dirs = get_target_lib_info(target_os, arch)
+	dst_lib = Path(dst_root) / "lib"
+	dst_dir = (dst_lib / str(arch_dirs[0])) if arch_dirs else dst_lib
+	dst_dir.mkdir(parents=True, exist_ok=True)
+	copied = []
+	names_log = []
+	for item in extra_libs:
+		lib_p, out_name = item if isinstance(item, tuple) else (Path(item), Path(item).name)
+		out_p = dst_dir / out_name
+		shutil.copy2(lib_p, out_p)
+		copied.append(out_p)
+		names_log.append(f"{lib_p.name}->{out_name}" if lib_p.name != out_name else out_name)
+	print(f"[{label}] Bundled {len(copied)} extra library file(s) via -L -> {dst_dir}: {', '.join(names_log)}")
+	return copied
+
+
+def _normalize_os_token(os_name):
+	s = str(os_name or "").strip().lower()
+	aliases = {
+		"darwin": "macos",
+		"osx": "macos",
+		"mac": "macos",
+		"win": "windows",
+		"win32": "windows",
+		"win64": "windows",
+	}
+	return aliases.get(s, s)
+
+
+def _normalize_arch_token(target_os, arch_name):
+	s = str(arch_name or "").strip().lower()
+	if not s or s in ("null", "none", "auto"):
+		return ""
+	norm_os = _normalize_os_token(target_os)
+	if s in ("x64", "amd64", "x86_64", "intel"):
+		return "x86_64" if norm_os == "android" else "x64"
+	if s in ("x86", "i386", "i686", "win32", "a86"):
+		return "x86"
+	if s in ("arm64", "aarch64", "arm64-v8a", "a64", "m1", "m2", "apple_silicon", "device", "iphoneos"):
+		return "arm64-v8a" if norm_os == "android" else "arm64"
+	if s in ("arm", "armhf", "armv7", "armv7l", "armeabi-v7a"):
+		return "armeabi-v7a" if norm_os == "android" else "armhf"
+	if s in ("sim", "simulator", "iosimulator"):
+		return "simulator"
+	return s
+
+
+def _default_arch_for_os(target_os):
+	norm_os = _normalize_os_token(target_os)
+	info = sys_checker.get_arch()
+	bit = info.get("bit", 64)
+	machine = info.get("machine", "").lower()
+	if norm_os == "windows":
+		return "x64" if bit == 64 else "x86"
+	if norm_os == "android":
+		return "arm64-v8a"
+	if norm_os in ("macos", "ios"):
+		return "arm64"
+	if norm_os == "linux":
+		if "aarch64" in machine or "arm64" in machine:
+			return "arm64"
+		if "arm" in machine:
+			return "armhf"
+		return "x64" if bit == 64 else "x86"
+	return ""
+
+
+def _selector_match_specificity(selector, target_os, target_arch=None):
+	"""Return 0 (no match), 1 (OS-only or wildcard arch match), or 2 (exact os.arch match)."""
+	sel = str(selector or "").strip().lower()
+	if not sel:
+		return 0
+	if sel in ("*", "all"):
+		return 1
+	norm_os = _normalize_os_token(target_os)
+	norm_arch = _normalize_arch_token(norm_os, target_arch) if target_arch else ""
+	if "." in sel:
+		sel_os_raw, sel_arch_raw = sel.split(".", 1)
+		sel_os = _normalize_os_token(sel_os_raw)
+		if sel_os not in ("*", "all", norm_os):
+			return 0
+		if not norm_arch:
+			return 0
+		sel_arch = _normalize_arch_token(norm_os, sel_arch_raw)
+		if sel_arch in ("*", "all"):
+			return 1
+		if sel_arch == norm_arch:
+			return 2 if sel_os == norm_os else 1
+		return 0
+	if _normalize_os_token(sel) == norm_os:
+		return 1
+	return 0
+
+
+def _merge_list_unique(base_val, extra_val):
+	out = []
+	for src in (base_val, extra_val):
+		if src is None:
+			continue
+		items = list(src) if isinstance(src, (list, tuple)) else [src]
+		for x in items:
+			if x not in out:
+				out.append(x)
+	return out
+
+
+def _resolve_scoped_config(base_cfg, scoped_overrides, target_os, target_arch=None):
+	"""Resolve global config + matching &[os, os.arch, ...] overrides for a specific (target_os, target_arch)."""
+	resolved = {}
+	for k, v in base_cfg.items():
+		resolved[k] = list(v) if isinstance(v, list) else v
+	if not scoped_overrides:
+		return resolved
+
+	matches = []
+	for idx, (key, selectors, val) in enumerate(scoped_overrides):
+		best_spec = 0
+		for sel in selectors:
+			sp = _selector_match_specificity(sel, target_os, target_arch)
+			if sp > best_spec:
+				best_spec = sp
+		if best_spec > 0:
+			matches.append((best_spec, idx, key, val))
+
+	# Apply less-specific (OS-level) rules first, then exact os.arch rules so more specific overrides win
+	matches.sort(key=lambda t: (t[0], t[1]))
+	for _spec, _idx, key, val in matches:
+		if key in _ADDITIVE_CONFIG_KEYS:
+			resolved[key] = _merge_list_unique(resolved.get(key), val)
+		else:
+			resolved[key] = list(val) if isinstance(val, list) else val
+	return resolved
+
+
+def _has_arch_specific_overrides(scoped_overrides, target_os):
+	if not scoped_overrides:
+		return False
+	norm_os = _normalize_os_token(target_os)
+	for _key, selectors, _val in scoped_overrides:
+		for sel in selectors:
+			s = str(sel or "").strip().lower()
+			if "." in s:
+				sel_os = _normalize_os_token(s.split(".", 1)[0])
+				if sel_os in ("*", "all", norm_os):
+					return True
+	return False
 
 
 def dopackage(PROJECT, PROJECT_FULL_NAME, target_os="windows"):
@@ -3018,7 +3404,60 @@ def _ensure_windows_gcc():
 	raise RuntimeError("Could not find or download MinGW-w64 GCC compiler for G2RT build.")
 
 
-def _build_g2rt_runtime_zip(out_zip_path, app_root, arch=None):
+def _parse_g2rt_win_flags(args):
+	"""Parse short & long flags for Windows G2RT."""
+	opts = {
+		"windowed": False,
+		"clean": False,
+		"no_cython": False,
+		"opt_level": "-O1",
+		"icon": None,
+		"exclude": set(),
+		"include": set(),
+	}
+	items = list(args or ())
+	i = 0
+	while i < len(items):
+		raw = str(items[i]).strip()
+		low = raw.lower()
+		if low in ("-w", "--windowed", "--noconsole", "--windows-disable-console"):
+			opts["windowed"] = True
+		elif low in ("-c", "--console"):
+			opts["windowed"] = False
+		elif low in ("-cl", "--clean", "--no-cache"):
+			opts["clean"] = True
+		elif low in ("--no-cy", "--no-cython", "--vault", "--vault-only"):
+			opts["no_cython"] = True
+		elif raw in ("-O0", "-O1", "-O2", "-O3"):
+			opts["opt_level"] = raw
+		elif low in ("-i", "--icon") and i + 1 < len(items):
+			opts["icon"] = str(items[i + 1]).strip().strip("'\"")
+			i += 1
+		elif low.startswith(("-i=", "--icon=")):
+			opts["icon"] = raw.split("=", 1)[1].strip().strip("'\"")
+		elif low in ("-x", "--exclude", "--exclude-module") and i + 1 < len(items):
+			for p in re.split(r"[;,]", str(items[i + 1])):
+				if p.strip():
+					opts["exclude"].add(p.strip().lower())
+			i += 1
+		elif low.startswith(("-x=", "--exclude=", "--exclude-module=")):
+			for p in re.split(r"[;,]", raw.split("=", 1)[1]):
+				if p.strip():
+					opts["exclude"].add(p.strip().lower())
+		elif low in ("-h", "--include", "--hidden-import") and i + 1 < len(items):
+			for p in re.split(r"[;,]", str(items[i + 1])):
+				if p.strip():
+					opts["include"].add(p.strip().lower())
+			i += 1
+		elif low.startswith(("-h=", "--include=", "--hidden-import=")):
+			for p in re.split(r"[;,]", raw.split("=", 1)[1]):
+				if p.strip():
+					opts["include"].add(p.strip().lower())
+		i += 1
+	return opts
+
+
+def _build_g2rt_runtime_zip(out_zip_path, app_root, arch=None, extra_exclude=(), force_include=()):
 	"""Đóng gói Python runtime + stdlib (pythonXY.zip) + site-packages + pyaudiogaming + BASS DLLs thành 1 gói nén để nhúng ẩn vào EXE."""
 	py_base = Path(sys.base_prefix).resolve()
 	py_env = Path(sys.prefix).resolve()
@@ -3074,9 +3513,15 @@ def _build_g2rt_runtime_zip(out_zip_path, app_root, arch=None):
 		"pandas": ("pandas",),
 		"cv2": ("cv2",),
 	}
+	force_inc_low = {str(x).strip().lower() for x in (force_include or ()) if x}
 	for kw, pkgs in optional_heavy.items():
-		if kw not in proj_text_low:
+		if kw not in proj_text_low and kw not in force_inc_low and not any(p in force_inc_low for p in pkgs):
 			skip_site.update(pkgs)
+	for ex in (extra_exclude or ()):
+		ex_low = str(ex).strip().lower()
+		if ex_low:
+			skip_site.add(ex_low)
+	skip_site.difference_update(force_inc_low)
 
 	out_zip_path = Path(out_zip_path)
 	out_zip_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3261,8 +3706,13 @@ def build_g2rt_windows(project, name, data=(), arch=None, args=(), rename_file=N
 		shutil.rmtree(work_dir, ignore_errors=True)
 	work_dir.mkdir(parents=True, exist_ok=True)
 
+	win_opts = _parse_g2rt_win_flags(args)
 	rt_zip = work_dir / "rt_payload.zip"
-	py_dll, py_tag, rt_hash = _build_g2rt_runtime_zip(rt_zip, app_root, arch=arch)
+	py_dll, py_tag, rt_hash = _build_g2rt_runtime_zip(
+		rt_zip, app_root, arch=arch,
+		extra_exclude=win_opts["exclude"],
+		force_include=win_opts["include"],
+	)
 
 	# Collect all project .py files: top-level AND subpackages / PEP 420 namespace packages (e.g. maps/)
 	py_targets = []
@@ -3309,6 +3759,9 @@ def build_g2rt_windows(project, name, data=(), arch=None, args=(), rename_file=N
 
 	max_workers = _resolve_worker_count(workers)
 	cache_root = GLOBAL_CACHE_HOME / "cython_cache" / f"win_py{py_tag}"
+	if win_opts["clean"] and cache_root.is_dir():
+		print("[G2RT] Cleaning Cython object cache (--clean)...")
+		shutil.rmtree(cache_root, ignore_errors=True)
 	cache_root.mkdir(parents=True, exist_ok=True)
 
 	# Compile top-level .py -> .c -> .o in parallel; pack entry + subpackages (maps/...) into encrypted vault inside g2rt.dll
@@ -3320,12 +3773,12 @@ def build_g2rt_windows(project, name, data=(), arch=None, args=(), rename_file=N
 	for py_path, mod_name, rel_posix in py_targets:
 		src_bytes = py_path.read_bytes()
 		short_name = mod_name.rpartition(".")[2]
-		if mod_name == entry_mod or short_name in seen_short_names:
+		if win_opts["no_cython"] or mod_name == entry_mod or short_name in seen_short_names:
 			fallback_entries.append((mod_name, False, rel_posix, src_bytes))
 			continue
 		seen_short_names.add(short_name)
 		src_hash = hashlib.sha256(src_bytes).hexdigest()[:20]
-		cache_obj = cache_root / f"{mod_name}.{cy_ver}.{src_hash}.o"
+		cache_obj = cache_root / f"{mod_name}.{cy_ver}.{win_opts['opt_level']}.{src_hash}.o"
 		if cache_obj.is_file():
 			compiled_objs[mod_name] = cache_obj
 		else:
@@ -3352,7 +3805,7 @@ def build_g2rt_windows(project, name, data=(), arch=None, args=(), rename_file=N
 			if r1.returncode != 0 or not c_out.is_file():
 				return item, None
 			cc_cmd = [
-				gcc_exe, "-c", "-O1", *win64_flag, "-DCYTHON_PEP489_MULTI_PHASE_INIT=0",
+				gcc_exe, "-c", win_opts["opt_level"], *win64_flag, "-DCYTHON_PEP489_MULTI_PHASE_INIT=0",
 				f"-I{py_inc}", str(c_out), "-o", str(o_out)
 			]
 			r2 = subprocess.run(cc_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, creationflags=_LOW_PRIORITY_FLAGS)
@@ -3973,9 +4426,21 @@ int wmain(int argc, wchar_t **argv) {{
 	launcher_c_path.write_text(launcher_c, encoding="utf-8")
 	exe_path = target_dist / exe_base
 
-	args_low = {str(a).lower() for a in (args or ())}
-	is_windowed = any(flag in args_low for flag in ("-w", "--windowed", "--noconsole", "--windows-disable-console"))
-	exe_cmd = [gcc_exe, "-O2", "-s", "-municode", str(launcher_c_path), "-o", str(exe_path)]
+	is_windowed = win_opts["windowed"]
+	res_objs = []
+	if win_opts["icon"]:
+		ico_cand = Path(win_opts["icon"]) if Path(win_opts["icon"]).is_absolute() else (app_root / win_opts["icon"])
+		windres_exe = Path(gcc_bin_dir) / "windres.exe"
+		if ico_cand.is_file() and windres_exe.is_file():
+			rc_file = work_dir / "_g2rt_icon.rc"
+			res_obj = work_dir / "_g2rt_icon.o"
+			rc_file.write_text(f'1 ICON "{ico_cand.resolve().as_posix()}"\n', encoding="utf-8")
+			r_rc = subprocess.run([str(windres_exe), str(rc_file), "-O", "coff", "-o", str(res_obj)], capture_output=True, text=True, env=run_env)
+			if r_rc.returncode == 0 and res_obj.is_file():
+				res_objs.append(str(res_obj))
+		elif not ico_cand.is_file():
+			print(f"[G2RT] Warning: Icon file not found: {win_opts['icon']}")
+	exe_cmd = [gcc_exe, "-O2", "-s", "-municode", str(launcher_c_path), *res_objs, "-o", str(exe_path)]
 	if is_windowed:
 		exe_cmd.insert(1, "-mwindows")
 
@@ -4007,6 +4472,10 @@ int wmain(int argc, wchar_t **argv) {{
 
 	print("[G2RT] Step 5/5: Copying platform libraries (lib/) and application data...")
 	copy_platform_libs(str(ROOT), str(target_dist), "windows", arch)
+	_, find_lib_specs, ignore_missing_libs = _extract_find_libs_args(args)
+	if find_lib_specs:
+		extra_libs = _discover_extra_libs(find_lib_specs, app_root, "windows", arch, ignore_missing=ignore_missing_libs)
+		_copy_extra_libs_to_dir(extra_libs, target_dist, "windows", arch, label="G2RT")
 
 	for elem in (data or ()):
 		if os.path.exists(elem):
@@ -4025,167 +4494,387 @@ int wmain(int argc, wchar_t **argv) {{
 	return True
 
 
-def build(PROJECT=None, PROJECT_FULL_NAME=None, args_compile=[], data=[], rename_file=None, packet=False, zstandard=True, mode="pyinstaller", platforms=None, arch=None, log=False, workers=None, error_mode=1, use_g2rt_tk=True, check=True, test_run=False, preserve_user_files=None):
-	if PROJECT is None and PROJECT_FULL_NAME is None:
+def _resolve_target_matrix(platforms, base_cfg, scoped_overrides):
+	"""Resolve platform + arch settings into an ordered list of (target_os, build_arch, match_arch) jobs.
+	Supports:
+	- Single platform: platform = windows (builds normally -> dist/<name>)
+	- List of platforms: platform = [windows, linux, android]
+	- Platform with inline arch: platform = [windows.x64, android.arm64-v8a]
+	- Single/list arch applying to platform: arch = x64 or arch = [x64]
+	- OS-scoped arch entries: arch = [linux.x64, linux.arm64, android.arm64-v8a]
+	  (if platform is null, infers target OSes from arch automatically!)
+	- Scoped overrides: arch&[android] = [arm64-v8a, x86_64]
+	"""
+	def _as_items(val):
+		if val is None:
+			return []
+		if isinstance(val, (list, tuple)):
+			return [str(x).strip() for x in val if str(x).strip() and str(x).strip().lower() not in ("null", "none")]
+		s = str(val).strip()
+		if not s or s.lower() in ("null", "none"):
+			return []
+		if "," in s:
+			return [p.strip() for p in s.split(",") if p.strip()]
+		return [s]
+
+	raw_plat_items = _as_items(platforms)
+	raw_global_arch_items = _as_items(base_cfg.get("arch"))
+
+	# Parse OS-qualified entries inside global arch: e.g. [linux.x64, android.arm64-v8a, x64]
+	arch_by_os = {}
+	plain_global_arches = []
+	for item in raw_global_arch_items:
+		if "." in item:
+			o_part, a_part = item.split(".", 1)
+			o_norm = _normalize_os_token(o_part)
+			a_clean = a_part.strip()
+			if o_norm and a_clean:
+				arch_by_os.setdefault(o_norm, [])
+				if a_clean not in arch_by_os[o_norm]:
+					arch_by_os[o_norm].append(a_clean)
+		else:
+			if item not in plain_global_arches:
+				plain_global_arches.append(item)
+
+	# Parse platform entries (also allowing inline os.arch like platform = [linux.x64, windows.x64])
+	plat_order = []
+	plat_inline_arches = {}
+	for item in raw_plat_items:
+		if "." in item:
+			o_part, a_part = item.split(".", 1)
+			o_norm = _normalize_os_token(o_part)
+			a_clean = a_part.strip()
+			if o_norm:
+				if o_norm not in plat_order:
+					plat_order.append(o_norm)
+				if a_clean:
+					plat_inline_arches.setdefault(o_norm, [])
+					if a_clean not in plat_inline_arches[o_norm]:
+						plat_inline_arches[o_norm].append(a_clean)
+		else:
+			o_norm = _normalize_os_token(item)
+			if o_norm and o_norm not in plat_order:
+				plat_order.append(o_norm)
+
+	# If platform wasn't explicitly set, infer from OS-prefixed arch entries or fall back to host OS
+	if not plat_order:
+		if arch_by_os:
+			plat_order = list(arch_by_os.keys())
+		else:
+			plat_order = [sys_checker.get_platform()["os"]]
+
+	jobs = []
+	for target_os in plat_order:
+		os_cfg = _resolve_scoped_config(base_cfg, scoped_overrides, target_os, target_arch=None)
+		# Priority for arch of this OS:
+		# 1. Inline arch in platform (e.g. platform=[linux.x64])
+		# 2. OS-scoped arch override (arch&[linux]=...) if it differs from base arch
+		# 3. OS-prefixed entries in global arch (arch=[linux.x64, linux.arm64])
+		# 4. Plain arch entries in global arch (arch=[x64] -> follows platform above)
+		# 5. Default arch for this OS (build_arch=None, match_arch=default)
+		scoped_arch_items = _as_items(os_cfg.get("arch"))
+		if plat_inline_arches.get(target_os):
+			chosen_arches = list(plat_inline_arches[target_os])
+		elif os_cfg.get("arch") != base_cfg.get("arch") and scoped_arch_items:
+			chosen_arches = [a.split(".", 1)[1].strip() if "." in a else a for a in scoped_arch_items]
+		elif arch_by_os.get(target_os):
+			chosen_arches = list(arch_by_os[target_os])
+		elif plain_global_arches:
+			chosen_arches = list(plain_global_arches)
+		else:
+			chosen_arches = []
+
+		if not chosen_arches:
+			jobs.append((target_os, None, _default_arch_for_os(target_os)))
+		else:
+			for a in chosen_arches:
+				jobs.append((target_os, a, a))
+
+	return plat_order, jobs
+
+
+def build(PROJECT=None, PROJECT_FULL_NAME=None, args_compile=[], data=[], rename_file=None, packet=False, zstandard=True, mode="pyinstaller", platforms=None, arch=None, log=False, workers=None, error_mode=1, use_g2rt_tk=True, check=True, test_run=False, preserve_user_files=None, scoped_overrides=None):
+	def _as_bool(v, default=False):
+		if isinstance(v, bool):
+			return v
+		if isinstance(v, str):
+			s = v.strip().lower()
+			if s in ("1", "true", "yes", "on"):
+				return True
+			if s in ("0", "false", "no", "off", "none", ""):
+				return False
+		return default if v is None else bool(v)
+
+	if PROJECT is None and PROJECT_FULL_NAME is None and not scoped_overrides:
 		print("Error: you should fill full project or file name you want compile!")
 		sys.exit(1)
-	if PROJECT is None:
-		PROJECT = PROJECT_FULL_NAME
-	elif PROJECT_FULL_NAME is None:
-		PROJECT_FULL_NAME = PROJECT
 
-	if isinstance(use_g2rt_tk, str):
-		use_g2rt_tk = use_g2rt_tk.strip().lower() not in ("0", "false", "no", "off", "none", "")
-	else:
-		use_g2rt_tk = bool(use_g2rt_tk)
-	if isinstance(check, str):
-		check = check.strip().lower() not in ("0", "false", "no", "off", "none", "")
-	else:
-		check = bool(check)
-	if isinstance(test_run, str):
-		test_run = test_run.strip().lower() in ("1", "true", "yes", "on")
-	else:
-		test_run = bool(test_run)
-	error_mode = _normalize_error_mode(error_mode)
+	base_cfg = {
+		"PROJECT": PROJECT,
+		"PROJECT_FULL_NAME": PROJECT_FULL_NAME,
+		"args_compile": list(args_compile) if isinstance(args_compile, list) else ([str(args_compile)] if args_compile else []),
+		"data": list(data) if isinstance(data, list) else ([str(data)] if data else []),
+		"rename_file": rename_file,
+		"packet": _as_bool(packet, False),
+		"zstandard": _as_bool(zstandard, True),
+		"mode": mode or "pyinstaller",
+		"arch": arch,
+		"log": log,
+		"workers": workers,
+		"error_mode": error_mode,
+		"use_g2rt_tk": _as_bool(use_g2rt_tk, True),
+		"check": _as_bool(check, True),
+		"test_run": _as_bool(test_run, False),
+		"preserve_user_files": preserve_user_files,
+	}
 
-	if not isinstance(args_compile, list):
-		args_compile = [str(args_compile)] if args_compile else []
-	if not isinstance(data, list):
-		data = [str(data)] if data else []
-	if rename_file is None:
-		rename_file = PROJECT_FULL_NAME
+	target_platforms, target_jobs = _resolve_target_matrix(platforms, base_cfg, scoped_overrides)
+	arches_per_os = {}
+	for t_os, _ba, _ma in target_jobs:
+		arches_per_os[t_os] = arches_per_os.get(t_os, 0) + 1
 
-	if not platforms:
-		target_platforms = [sys_checker.get_platform()["os"]]
-	elif isinstance(platforms, str):
-		target_platforms = [platforms.lower().strip()]
-	elif isinstance(platforms, list):
-		target_platforms = [p.lower().strip() for p in platforms]
-	else:
-		target_platforms = [sys_checker.get_platform()["os"]]
+	log_default_name = PROJECT_FULL_NAME or PROJECT or "build"
+	with _BuildLogContext(log, default_name=log_default_name):
+		# Run preflight check once per unique (project, target_os, match_arch) before dispatching workers
+		preflight_done = set()
+		prepared_jobs = []
+		for target_os, build_arch, match_arch in target_jobs:
+			cfg = _resolve_scoped_config(base_cfg, scoped_overrides, target_os, target_arch=match_arch)
+			cur_project = cfg["PROJECT"] or cfg["PROJECT_FULL_NAME"]
+			cur_full_raw = cfg["PROJECT_FULL_NAME"] or cur_project
+			if not cur_project:
+				print(f"Error: you should fill project or project_full_name for target '{target_os}'!")
+				sys.exit(1)
 
-	with _BuildLogContext(log, default_name=PROJECT_FULL_NAME or PROJECT):
-		if check and "--no-check" not in sys.argv:
-			extra_reqs = [a for a in args_compile if not str(a).startswith("-")]
-			preflight_check(
-				PROJECT,
-				data=data,
-				target_os=target_platforms[0] if target_platforms else None,
-				extra_reqs=extra_reqs,
-				test_run=test_run or ("--test-run" in sys.argv),
-			)
-		for target_os in target_platforms:
-			if len(target_platforms) > 1:
-				current_full_name = f"{PROJECT_FULL_NAME}_{target_os}"
+			cur_args = cfg["args_compile"] if isinstance(cfg["args_compile"], list) else ([str(cfg["args_compile"])] if cfg["args_compile"] else [])
+			cur_data = cfg["data"] if isinstance(cfg["data"], list) else ([str(cfg["data"])] if cfg["data"] else [])
+			cur_rename = cfg["rename_file"] if cfg["rename_file"] is not None else cur_full_raw
+			cur_packet = _as_bool(cfg["packet"], False)
+			cur_zstandard = _as_bool(cfg["zstandard"], True)
+			cur_mode = str(cfg["mode"] or "pyinstaller").lower().strip()
+			cur_workers = cfg["workers"]
+			cur_error_mode = _normalize_error_mode(cfg["error_mode"])
+			cur_use_g2rt_tk = _as_bool(cfg["use_g2rt_tk"], True)
+			cur_check = _as_bool(cfg["check"], True)
+			cur_test_run = _as_bool(cfg["test_run"], False)
+			cur_preserve = cfg["preserve_user_files"]
+
+			if cur_check and "--no-check" not in sys.argv:
+				pf_key = (cur_project, target_os, str(match_arch or ""))
+				if pf_key not in preflight_done:
+					preflight_done.add(pf_key)
+					cleaned_pf_args, _, _ = _extract_find_libs_args(cur_args)
+					extra_reqs = [a for a in cleaned_pf_args if not str(a).startswith("-")]
+					preflight_check(
+						cur_project,
+						data=cur_data,
+						target_os=target_os,
+						extra_reqs=extra_reqs,
+						test_run=cur_test_run or ("--test-run" in sys.argv),
+					)
+
+			if len(target_platforms) > 1 and cur_full_raw == (PROJECT_FULL_NAME or PROJECT):
+				current_full_name = f"{cur_full_raw}_{target_os}"
 			else:
-				current_full_name = PROJECT_FULL_NAME
+				current_full_name = cur_full_raw
+			if arches_per_os.get(target_os, 1) > 1 and match_arch:
+				current_full_name = f"{current_full_name}_{match_arch}"
 
-			copydir = f"dist/{current_full_name}"
+			prepared_jobs.append({
+				"target_os": target_os,
+				"build_arch": build_arch,
+				"match_arch": match_arch,
+				"project": cur_project,
+				"full_raw": cur_full_raw,
+				"full_name": current_full_name,
+				"copydir": f"dist/{current_full_name}",
+				"args": cur_args,
+				"data": cur_data,
+				"rename": cur_rename,
+				"packet": cur_packet,
+				"zstandard": cur_zstandard,
+				"mode": cur_mode,
+				"workers": cur_workers,
+				"error_mode": cur_error_mode,
+				"use_g2rt_tk": cur_use_g2rt_tk,
+				"preserve": cur_preserve,
+			})
 
-			if mode.lower().strip() == "g2rt" and target_os in ("android", "linux", "macos", "darwin", "ios"):
-				if use_g2rt_tk:
+		def _execute_one_job(job, inner_workers_override=None):
+			target_os = job["target_os"]
+			cur_arch = job["build_arch"]
+			cur_project = job["project"]
+			cur_full_raw = job["full_raw"]
+			current_full_name = job["full_name"]
+			copydir = job["copydir"]
+			cur_args = job["args"]
+			cur_data = job["data"]
+			cur_rename = job["rename"]
+			cur_packet = job["packet"]
+			cur_zstandard = job["zstandard"]
+			cur_mode = job["mode"]
+			cur_workers = inner_workers_override if inner_workers_override is not None else job["workers"]
+			cur_error_mode = job["error_mode"]
+			cur_use_g2rt_tk = job["use_g2rt_tk"]
+			cur_preserve = job["preserve"]
+
+			if cur_mode == "g2rt" and target_os in ("android", "linux", "macos", "darwin", "ios"):
+				if cur_use_g2rt_tk:
 					from pyaudiogaming.g2rt.builder import build_g2rt_target
 					build_g2rt_target(
-						project=PROJECT,
-						name=PROJECT_FULL_NAME,
+						project=cur_project,
+						name=cur_full_raw,
 						target_os=target_os,
-						data=data,
-						arch=arch,
-						args=args_compile,
-						rename_file=rename_file,
+						data=cur_data,
+						arch=cur_arch,
+						args=cur_args,
+						rename_file=cur_rename,
 						out_dir=copydir,
-						error_mode=error_mode,
+						error_mode=cur_error_mode,
+						workers=cur_workers,
 					)
-					if packet:
-						dopackage(PROJECT, current_full_name, target_os)
-					continue
+					if cur_packet:
+						dopackage(cur_project, current_full_name, target_os)
+					return True
 				else:
 					print(f"[Compile] use_g2rt_tk=false -> falling back to legacy builder for '{target_os}'.")
 
 			if target_os == "android":
 				valid_android_modes = ("beeware", "briefcase", "android", "buildozer", "g2rt")
-				if mode.lower().strip() not in valid_android_modes:
-					print(f"Notice: Mode '{mode}' is for desktop. Automatically switching to 'beeware' (g2rt) for Android APK build.")
+				if cur_mode not in valid_android_modes:
+					print(f"Notice: Mode '{cur_mode}' is for desktop. Automatically switching to 'beeware' (g2rt) for Android APK build.")
 
 				build_android(
-					project=PROJECT,
-					name=PROJECT_FULL_NAME,
-					data=data,
-					arch=arch,
-					args=args_compile,
+					project=cur_project,
+					name=cur_full_raw,
+					data=cur_data,
+					arch=cur_arch,
+					args=cur_args,
 					prepare_only="--skip-compile" in sys.argv,
-					rename_file=rename_file,
+					rename_file=cur_rename,
 					out_dir=copydir,
-					workers=workers,
-					error_mode=error_mode
+					workers=cur_workers,
+					error_mode=cur_error_mode
 				)
-				if packet:
-					dopackage(PROJECT, current_full_name, target_os)
-				continue
+				if cur_packet:
+					dopackage(cur_project, current_full_name, target_os)
+				return True
 
-			if target_os == "windows" and mode.lower().strip() == "g2rt":
+			if target_os == "windows" and cur_mode == "g2rt":
 				build_g2rt_windows(
-					project=PROJECT,
+					project=cur_project,
 					name=current_full_name,
-					data=data,
-					arch=arch,
-					args=args_compile,
-					rename_file=rename_file,
+					data=cur_data,
+					arch=cur_arch,
+					args=cur_args,
+					rename_file=cur_rename,
 					out_dir=copydir,
-					workers=workers,
-					error_mode=error_mode,
-					preserve_user_files=preserve_user_files
+					workers=cur_workers,
+					error_mode=cur_error_mode,
+					preserve_user_files=cur_preserve
 				)
-				if packet:
-					dopackage(PROJECT, current_full_name, target_os)
-				continue
+				if cur_packet:
+					dopackage(cur_project, current_full_name, target_os)
+				return True
 
-			if target_os in ("ios", "web") or (mode.lower().strip() in ("beeware", "briefcase") and target_os in _BEEWARE_TARGET_MAP):
-				if target_os in ("ios", "web") and mode.lower().strip() not in ("beeware", "briefcase", "ios", "web"):
-					print(f"Notice: Mode '{mode}' is not supported for '{target_os}'. Automatically switching to 'beeware'.")
+			if target_os in ("ios", "web") or (cur_mode in ("beeware", "briefcase") and target_os in _BEEWARE_TARGET_MAP):
+				if target_os in ("ios", "web") and cur_mode not in ("beeware", "briefcase", "ios", "web"):
+					print(f"Notice: Mode '{cur_mode}' is not supported for '{target_os}'. Automatically switching to 'beeware'.")
 
 				build_beeware(
-					project=PROJECT,
-					name=PROJECT_FULL_NAME,
+					project=cur_project,
+					name=cur_full_raw,
 					target_os=target_os,
-					data=data,
-					arch=arch,
-					args=args_compile,
+					data=cur_data,
+					arch=cur_arch,
+					args=cur_args,
 					prepare_only="--skip-compile" in sys.argv,
-					rename_file=rename_file,
+					rename_file=cur_rename,
 					out_dir=copydir,
-					error_mode=error_mode
+					error_mode=cur_error_mode
 				)
-				if packet:
-					dopackage(PROJECT, current_full_name, target_os)
-				continue
+				if cur_packet:
+					dopackage(cur_project, current_full_name, target_os)
+				return True
 
+			cleaned_desktop_args, find_lib_specs, ignore_missing_libs = _extract_find_libs_args(cur_args)
 			print("=" * 50)
-			print(f"Building '{PROJECT}' -> '{PROJECT_FULL_NAME}' | Tool: {mode} | Target OS: {target_os} | Arch: {arch or 'auto'}")
+			print(f"Building '{cur_project}' -> '{cur_full_raw}' | Tool: {cur_mode} | Target OS: {target_os} | Arch: {cur_arch or 'auto'}")
 
 			if "--skip-compile" in sys.argv:
 				print("Skipping compile step...")
 			else:
-				cmd = build_command(mode, PROJECT, current_full_name, rename_file, args_compile, zstandard, target_os, arch)
-				if not run_build_step(cmd, PROJECT):
+				cmd = build_command(cur_mode, cur_project, current_full_name, cur_rename, cleaned_desktop_args, cur_zstandard, target_os, cur_arch)
+				if not run_build_step(cmd, cur_project):
 					raise RuntimeError("Build failed; packaging stopped")
+
+			if find_lib_specs:
+				entry_parent = Path(str(cur_project) + ".py").resolve().parent if not str(cur_project).endswith(".py") else Path(str(cur_project)).resolve().parent
+				extra_libs = _discover_extra_libs(find_lib_specs, entry_parent, target_os, cur_arch, ignore_missing=ignore_missing_libs)
+				_copy_extra_libs_to_dir(extra_libs, copydir, target_os, cur_arch, label="Compile")
 
 			print(f"Making libraries for {target_os}...")
 			try:
-				copy_platform_libs("pyaudiogaming", copydir, target_os, arch)
-				if data:
-					for elem in data:
+				copy_platform_libs("pyaudiogaming", copydir, target_os, cur_arch)
+				if cur_data:
+					for elem in cur_data:
 						if os.path.exists(elem):
 							print(f"Updating data: {elem}...")
 							dest_elem = os.path.join(copydir, elem)
-							kept = _replace_data_preserving_config(elem, dest_elem, preserve_patterns=preserve_user_files)
+							kept = _replace_data_preserving_config(elem, dest_elem, preserve_patterns=cur_preserve)
 							if kept:
 								print(f"  -> Cleaned old '{elem}', preserved {kept} user config file(s).")
 			except Exception as e:
 				print(f"Warning while copying libraries/data: {e}")
 
-			if packet:
-				dopackage(PROJECT, current_full_name, target_os)
+			if cur_packet:
+				dopackage(cur_project, current_full_name, target_os)
+			return True
+
+		# When building multiple OS/arch targets, check host CPU & RAM and parallelize safely via worker.TaskPool
+		parallel_safe = [j for j in prepared_jobs if j["mode"] == "g2rt"]
+		serial_jobs = [j for j in prepared_jobs if j["mode"] != "g2rt"]
+
+		if len(parallel_safe) > 1:
+			from pyaudiogaming import worker as _pyag_worker
+			hw = _pyag_worker.get_system_resources()
+			total_budget = _pyag_worker.recommended_workers(requested=workers, memory_per_task_mb=768, max_cap=4)
+			outer_workers = _pyag_worker.recommended_workers(
+				task_count=len(parallel_safe),
+				requested=workers,
+				memory_per_task_mb=1024,
+				max_cap=min(4, total_budget),
+			)
+			inner_workers = max(1, total_budget // max(1, outer_workers))
+			ram_str = f"{hw['avail_ram_mb'] / 1024:.1f}/{hw['total_ram_mb'] / 1024:.1f} GB free RAM" if hw["total_ram_mb"] else "RAM unknown"
+			print(
+				f"[Compile] Hardware check: {hw['cpu_count']} CPU(s), {ram_str} -> "
+				f"running {len(parallel_safe)} target(s) with {outer_workers} parallel worker(s) "
+				f"(inner_workers={inner_workers}) via worker.TaskPool."
+			)
+			if outer_workers > 1:
+				with _pyag_worker.TaskPool(mode="thread", max_workers=outer_workers) as pool:
+					handles = [
+						(j, pool.submit(_execute_one_job, j, inner_workers, tag=f"{j['target_os']}.{j['match_arch'] or 'auto'}"))
+						for j in parallel_safe
+					]
+					errors = []
+					for j, h in handles:
+						try:
+							pool.wait(h)
+						except Exception as exc:
+							errors.append(f"[{j['target_os']}/{j['match_arch'] or 'auto'}] {exc}")
+					if errors:
+						raise RuntimeError("One or more parallel builds failed:\n" + "\n".join(errors))
+			else:
+				for j in parallel_safe:
+					_execute_one_job(j, inner_workers_override=inner_workers)
+		else:
+			for j in parallel_safe:
+				_execute_one_job(j)
+
+		for j in serial_jobs:
+			_execute_one_job(j)
 
 		print("Done!")
 
@@ -4195,7 +4884,13 @@ def create_template(filename="build.txt", legacy=False):
 	if not legacy:
 		content = (
 			"# PyAudioGaming Build Configuration (Key-Value Format)\n"
-			"# Lines starting with #, //, !, @ will be ignored\n\n"
+			"# Lines starting with #, //, !, @ will be ignored\n"
+			"# Per-OS / per-arch overrides: add &[os, os.arch] to any option (omit for all OS).\n"
+			"# Examples:\n"
+			"#   args&[windows.x64] = [--noconsole, --find-libs=extra_dlls]\n"
+			"#   args&[android.arm64-v8a] = [--find-libs=android_libs/arm64-v8a]\n"
+			"#   data&[windows] = [oo2core_9_win64.dll]\n"
+			"#   project_full_name&[android] = MyAudioGameMobile\n\n"
 			"project = main\n"
 			"project_full_name = MyAudioGame\n"
 			"args_compile = [--noconsole]\n"
@@ -4356,7 +5051,7 @@ def _parse_config_file(config_file):
 			"rename_file": None, "packet": False, "zstandard": True, "mode": "pyinstaller",
 			"platforms": None, "arch": None, "log": False, "workers": None,
 			"error_mode": 1, "use_g2rt_tk": True, "check": True, "test_run": False,
-			"preserve_user_files": None
+			"preserve_user_files": None, "scoped_overrides": []
 		}
 		key_map = {
 			"project": "PROJECT", "file": "PROJECT",
@@ -4377,12 +5072,26 @@ def _parse_config_file(config_file):
 		for line in lines:
 			if "=" not in line:
 				continue
-			k, v = line.split("=", 1)
+			k_raw, v = line.split("=", 1)
 			if "#" in v and not ("'" in v or '"' in v):
 				v = v.split("#", 1)[0]
-			k, val = k.strip().lower(), parse_val(v)
+			k_clean = k_raw.strip()
+			val = parse_val(v)
+			scoped_m = _SCOPED_KEY_RE.match(k_clean)
+			if scoped_m:
+				base_k = scoped_m.group(1).strip().lower()
+				sel_str = scoped_m.group(2).strip()
+				selectors = [s.strip().strip("'\"").lower() for s in sel_str.split(",") if s.strip()]
+				if base_k in key_map and selectors:
+					config["scoped_overrides"].append((key_map[base_k], selectors, val))
+				continue
+			k = k_clean.lower()
 			if k in key_map:
-				config[key_map[k]] = val
+				canonical = key_map[k]
+				if canonical in _ADDITIVE_CONFIG_KEYS and config.get(canonical):
+					config[canonical] = _merge_list_unique(config[canonical], val)
+				else:
+					config[canonical] = val
 		return "kv", config
 	if len(lines) < 6:
 		return "invalid", None
@@ -4417,11 +5126,16 @@ def _run_preflight_cli(target, test_run=False):
 	if os.path.isfile(cand) and cand.endswith(".txt"):
 		kind, parsed = _parse_config_file(os.path.abspath(cand))
 		if kind == "kv":
-			proj = parsed["PROJECT"] or parsed["PROJECT_FULL_NAME"]
-			data = parsed.get("data") or []
 			plats = parsed.get("platforms")
-			t_os = plats[0] if isinstance(plats, list) and plats else plats
-			reqs = [a for a in (parsed.get("args_compile") or []) if not str(a).startswith("-")]
+			t_os = _normalize_os_token(plats[0] if isinstance(plats, list) and plats else (plats or sys_checker.get_platform()["os"]))
+			os_cfg = _resolve_scoped_config(parsed, parsed.get("scoped_overrides"), t_os, target_arch=None)
+			raw_arch = os_cfg.get("arch")
+			eff_arch = raw_arch[0] if isinstance(raw_arch, list) and raw_arch else (raw_arch or _default_arch_for_os(t_os))
+			cfg = _resolve_scoped_config(parsed, parsed.get("scoped_overrides"), t_os, target_arch=eff_arch)
+			proj = cfg["PROJECT"] or cfg["PROJECT_FULL_NAME"]
+			data = cfg.get("data") or []
+			cleaned_args, _, _ = _extract_find_libs_args(cfg.get("args_compile") or [])
+			reqs = [a for a in cleaned_args if not str(a).startswith("-")]
 			preflight_check(proj, data=data, target_os=t_os, extra_reqs=reqs, test_run=test_run)
 			return
 		elif kind == "legacy" and parsed:

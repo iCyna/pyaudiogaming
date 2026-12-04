@@ -32,6 +32,11 @@ BASS_HRTF_ATTR_GAIN        = 3
 BASS_HRTF_ATTR_AIR_ABSORB  = 4
 BASS_HRTF_ATTR_REVERB_WET  = 5
 
+# Slide 3D modes for BASS_HRTF_Slide3D
+BASS_HRTF_SLIDE_ONCE       = 0
+BASS_HRTF_SLIDE_LOOP       = 1
+BASS_HRTF_SLIDE_PINGPONG   = 2
+
 # Spatialization / Panning Modes for BASS_HRTF_SetPanningMode
 BASS_HRTF_MODE_BINAURAL         = 0
 BASS_HRTF_MODE_PANNING          = 1
@@ -113,6 +118,12 @@ BASS_HRTF_LAYOUT_STEREO       = 1
 BASS_HRTF_LAYOUT_QUAD         = 2
 BASS_HRTF_LAYOUT_SURROUND_5_1 = 3
 BASS_HRTF_LAYOUT_SURROUND_7_1 = 4
+
+# Tone Profiles for BASS_HRTF_SetToneProfile / GetToneProfile
+BASS_HRTF_TONE_WARM    = 0
+BASS_HRTF_TONE_NATURAL = 1
+BASS_HRTF_TONE_CRISP   = 2
+BASS_HRTF_TONE_RAW     = 3
 
 # Load module:
 basshrtf_module = system.load_dll('bass_hrtf')
@@ -212,6 +223,24 @@ BASS_HRTF_SlidePosition = _bind(
     DWORD, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float
 )
 
+def _fallback_slide_3d(handle, fx, fy, fz, tx, ty, tz, time_ms, slide_mode=0, volume_step=2.5):
+    import math
+    d0 = math.sqrt(fx * fx + fy * fy + fz * fz)
+    a0 = 1.0 if volume_step == 0 else (max(0.0, 1.0 - d0 * (float(volume_step) / 100.0)) if volume_step > 0 else -1.0)
+    BASS_HRTF_Set3D(handle, float(fx), float(fy), float(fz), float(a0), 1)
+    if int(slide_mode) == 0 and float(time_ms) > 0.0:
+        return BASS_HRTF_SlidePosition(handle, float(tx), float(ty), float(tz), float(time_ms))
+    return 1
+
+BASS_HRTF_Slide3D = _bind(
+    'BASS_HRTF_Slide3D', BOOL,
+    DWORD,
+    ctypes.c_float, ctypes.c_float, ctypes.c_float,
+    ctypes.c_float, ctypes.c_float, ctypes.c_float,
+    ctypes.c_float, ctypes.c_int, ctypes.c_float,
+    fallback=_fallback_slide_3d
+)
+
 BASS_HRTF_SlideAttribute = _bind(
     'BASS_HRTF_SlideAttribute', BOOL,
     DWORD, ctypes.c_int, ctypes.c_float, ctypes.c_float
@@ -220,6 +249,7 @@ BASS_HRTF_SlideAttribute = _bind(
 # --- DSP & Stream Creation ---
 BASS_HRTF_AttachDSP = _bind('BASS_HRTF_AttachDSP', HDSP, DWORD, ctypes.c_int)
 BASS_HRTF_DetachDSP = _bind('BASS_HRTF_DetachDSP', BOOL, DWORD)
+BASS_HRTF_SetAutoHeadroom = _bind('BASS_HRTF_SetAutoHeadroom', None, BOOL, fallback=lambda enable: None)
 BASS_HRTF_SetEnabled = _bind('BASS_HRTF_SetEnabled', BOOL, DWORD, BOOL)
 BASS_HRTF_StreamCreate = _bind('BASS_HRTF_StreamCreate', HSTREAM, DWORD, DWORD)
 BASS_HRTF_Reset = _bind('BASS_HRTF_Reset', BOOL, DWORD)
@@ -349,3 +379,19 @@ BASS_HRTF_SetPathParams = _bind(
 BASS_HRTF_EnableVirtualSurround = _bind('BASS_HRTF_EnableVirtualSurround', BOOL, DWORD, BOOL, ctypes.c_int)
 BASS_HRTF_EnableAmbisonics = _bind('BASS_HRTF_EnableAmbisonics', BOOL, DWORD, BOOL, ctypes.c_int)
 BASS_HRTF_SetPanningMode = _bind('BASS_HRTF_SetPanningMode', BOOL, DWORD, ctypes.c_int)
+
+# --- Warmth / Tone Profile & Master Lookahead True-Peak Limiter (v6.0) ---
+_local_tone_profile = BASS_HRTF_TONE_WARM
+def _fallback_set_tone_profile(profile):
+    global _local_tone_profile
+    p = int(profile)
+    if 0 <= p <= 3:
+        _local_tone_profile = p
+
+BASS_HRTF_SetToneProfile = _bind('BASS_HRTF_SetToneProfile', None, ctypes.c_int, fallback=_fallback_set_tone_profile)
+BASS_HRTF_GetToneProfile = _bind('BASS_HRTF_GetToneProfile', ctypes.c_int, fallback=lambda: _local_tone_profile)
+BASS_HRTF_AttachMasterLimiter = _bind(
+    'BASS_HRTF_AttachMasterLimiter', HDSP,
+    DWORD, ctypes.c_float, ctypes.c_float, ctypes.c_float
+)
+BASS_HRTF_DetachMasterLimiter = _bind('BASS_HRTF_DetachMasterLimiter', BOOL, DWORD)

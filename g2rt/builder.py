@@ -13,6 +13,7 @@ G2RT Container Format (unified with Windows G2RT):
     at build time (never duplicated inside shells).
 """
 
+import glob
 import hashlib
 import importlib.util
 import io
@@ -566,7 +567,7 @@ def _refresh_chaquopy_app_imy(orig_imy_bytes, vault_key_hex):
 
 def stuff_android(shell_apk, out_apk, app_name, package_id, entry, vault_path, vault_key_hex,
                   version_hash, arch="arm64", data_zip=None, site_dir=None, android_so_map=None,
-                  error_mode=1, keystore_pem=None):
+                  error_mode=1, keystore_pem=None, extra_libs=()):
     profile = ARCH_PROFILES[("android", arch)]
     abi = profile["abi"]
     android_so_map = android_so_map or {}
@@ -649,6 +650,17 @@ def stuff_android(shell_apk, out_apk, app_name, package_id, entry, vault_path, v
             entries.append((arc, Path(so_path).read_bytes(), zipfile.ZIP_STORED))
             existing_arcnames.add(arc)
 
+    for item in (extra_libs or ()):
+        extra_so, out_name = item if isinstance(item, tuple) else (Path(item), Path(item).name)
+        extra_so = Path(extra_so)
+        if not extra_so.is_file():
+            continue
+        lib_fname = out_name if out_name.startswith("lib") else f"lib{out_name}"
+        arc = f"lib/{abi}/{lib_fname}"
+        if arc not in existing_arcnames:
+            entries.append((arc, extra_so.read_bytes(), zipfile.ZIP_STORED))
+            existing_arcnames.add(arc)
+
     unsigned_apk = Path(out_apk).with_suffix(".unsigned.apk")
     write_aligned_zip(entries, unsigned_apk)
     sign_apk_v2(unsigned_apk, out_apk, keystore_pem or DEFAULT_KEYSTORE_PEM)
@@ -657,7 +669,7 @@ def stuff_android(shell_apk, out_apk, app_name, package_id, entry, vault_path, v
 
 
 def stuff_linux(shell_tar, out_tar, app_name, entry, vault_path, vault_key_hex,
-                version_hash, arch="x64", data_zip=None, site_dir=None, error_mode=1):
+                version_hash, arch="x64", data_zip=None, site_dir=None, error_mode=1, extra_libs=()):
     profile = ARCH_PROFILES[("linux", arch)]
     meta = {
         "entry": entry,
@@ -709,15 +721,23 @@ def stuff_linux(shell_tar, out_tar, app_name, entry, vault_path, vault_key_hex,
             _add_bytes("app/site_packages.zip", sp_zip_bytes, mode=0o644)
 
         linux_lib_dir = ROOT / "lib" / profile["lib_dir"]
+        added_libs = set()
         if linux_lib_dir.is_dir():
             for so in sorted(linux_lib_dir.glob("*.so")):
                 _add_bytes(f"lib/{so.name}", so.read_bytes(), mode=0o755)
+                added_libs.add(so.name)
+        for item in (extra_libs or ()):
+            extra_so, out_name = item if isinstance(item, tuple) else (Path(item), Path(item).name)
+            extra_so = Path(extra_so)
+            if extra_so.is_file() and out_name not in added_libs:
+                _add_bytes(f"lib/{out_name}", extra_so.read_bytes(), mode=0o755)
+                added_libs.add(out_name)
 
     return Path(out_tar)
 
 
 def stuff_macos(shell_zip, out_zip, app_name, bundle_id, entry, vault_path, vault_key_hex,
-                version_hash, arch="arm64", data_zip=None, site_dir=None, error_mode=1):
+                version_hash, arch="arm64", data_zip=None, site_dir=None, error_mode=1, extra_libs=()):
     profile = ARCH_PROFILES[("macos", arch)]
     meta = {
         "entry": entry,
@@ -773,18 +793,29 @@ def stuff_macos(shell_zip, out_zip, app_name, bundle_id, entry, vault_path, vaul
             _write_app_file("site_packages.zip", sp_zip_bytes, zipfile.ZIP_STORED)
 
         mac_lib_dir = ROOT / "lib" / profile["lib_dir"]
+        added_mac = set()
         if mac_lib_dir.is_dir():
             for dylib in sorted(mac_lib_dir.glob("*.dylib")):
                 zi = zipfile.ZipInfo(f"{safe_app_bundle}/Contents/Frameworks/{dylib.name}")
                 zi.external_attr = 0o755 << 16
                 zi.compress_type = zipfile.ZIP_DEFLATED
                 zout.writestr(zi, dylib.read_bytes())
+                added_mac.add(dylib.name)
+        for item in (extra_libs or ()):
+            extra_dylib, out_name = item if isinstance(item, tuple) else (Path(item), Path(item).name)
+            extra_dylib = Path(extra_dylib)
+            if extra_dylib.is_file() and out_name not in added_mac:
+                zi = zipfile.ZipInfo(f"{safe_app_bundle}/Contents/Frameworks/{out_name}")
+                zi.external_attr = 0o755 << 16
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zout.writestr(zi, extra_dylib.read_bytes())
+                added_mac.add(out_name)
 
     return Path(out_zip)
 
 
 def stuff_ios(shell_ipa, out_ipa, app_name, bundle_id, entry, vault_path, vault_key_hex,
-              version_hash, arch="arm64", data_zip=None, site_dir=None, error_mode=1):
+              version_hash, arch="arm64", data_zip=None, site_dir=None, error_mode=1, extra_libs=()):
     profile = ARCH_PROFILES[("ios", arch)]
     meta = {
         "entry": entry,
@@ -840,6 +871,7 @@ def stuff_ios(shell_ipa, out_ipa, app_name, bundle_id, entry, vault_path, vault_
             _write_ios_file("site_packages.zip", sp_zip_bytes, zipfile.ZIP_STORED)
 
         ios_lib_dir = ROOT / "lib" / profile["lib_dir"]
+        added_ios = set()
         if ios_lib_dir.is_dir():
             for f in sorted(ios_lib_dir.glob("*.dylib")):
                 if f.is_file():
@@ -847,6 +879,16 @@ def stuff_ios(shell_ipa, out_ipa, app_name, bundle_id, entry, vault_path, vault_
                     zi.external_attr = 0o755 << 16
                     zi.compress_type = zipfile.ZIP_DEFLATED
                     zout.writestr(zi, f.read_bytes())
+                    added_ios.add(f.name)
+        for item in (extra_libs or ()):
+            extra_f, out_name = item if isinstance(item, tuple) else (Path(item), Path(item).name)
+            extra_f = Path(extra_f)
+            if extra_f.is_file() and out_name not in added_ios:
+                zi = zipfile.ZipInfo(f"{app_prefix}lib/{out_name}")
+                zi.external_attr = 0o755 << 16
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zout.writestr(zi, extra_f.read_bytes())
+                added_ios.add(out_name)
 
     return Path(out_ipa)
 
@@ -854,8 +896,134 @@ def stuff_ios(shell_ipa, out_ipa, app_name, bundle_id, entry, vault_path, vault_
 # ==============================================================================
 # 5. Unified Multi-Arch Entry Point (called from compile.py when mode="g2rt")
 # ==============================================================================
+_FIND_LIBS_FLAGS = ("-l", "--libs", "--lib", "--find-libs", "--find_libs", "--find-lib", "--find_lib", "--add-libs", "--add_libs", "--add-lib", "--add_lib")
+_IGNORE_MISSING_LIBS_FLAGS = ("-il", "--ignore-libs", "--ignore-missing-libs", "--ignore_missing_libs", "--skip-missing-libs", "--skip_missing_libs", "--allow-missing-libs", "--optional-libs")
+
+
+def _split_g2rt_lib_spec(spec):
+    s = str(spec or "").strip().strip("'\"")
+    colon_idx = s.rfind(":")
+    if colon_idx > 1:
+        cand_out = s[colon_idx + 1:].strip()
+        if cand_out and "/" not in cand_out and "\\" not in cand_out:
+            return s[:colon_idx].strip(), cand_out
+    return s, None
+
+
+def _normalize_g2rt_lib_name(src_path, norm_os, custom_name=None):
+    ext = ".so" if norm_os in ("android", "linux") else ".dylib"
+    orig_name = Path(src_path).name
+    if custom_name:
+        if custom_name.lower() == "keep":
+            out = orig_name
+        else:
+            stem = custom_name
+            for suf in (".dll", ".so", ".dylib"):
+                if stem.lower().endswith(suf):
+                    stem = stem[:-len(suf)]
+                    break
+            if not stem.startswith("lib"):
+                stem = f"lib{stem}"
+            out = f"{stem}{ext}"
+    else:
+        m_so = re.search(r"(\.so(?:\.\d+)*)$", orig_name, re.IGNORECASE)
+        if m_so:
+            suf = m_so.group(1)
+            stem = orig_name[:-len(suf)]
+        else:
+            stem, suf = os.path.splitext(orig_name)
+        cleaned_stem = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", stem).strip(" _-.")
+        out = f"{cleaned_stem or stem}{suf or ext}"
+        if norm_os == "android" and not out.startswith("lib"):
+            out = f"lib{out}"
+    return out
+
+
+def _discover_g2rt_extra_libs(find_lib_specs, app_root, norm_os, cur_arch, ignore_missing=False):
+    """Inspect binary headers (PE / ELF / Mach-O) to pick ONLY native libraries actually matching
+    (norm_os, cur_arch), and compute unified output filenames.
+    Returns list of (src_path: Path, out_filename: str).
+    Raises RuntimeError by default if no supporting library is found for this OS/arch,
+    unless ignore_missing=True (-IL / --ignore-missing-libs)."""
+    if not find_lib_specs:
+        return []
+    from pyaudiogaming import system as _sys_chk
+
+    app_root = Path(app_root).resolve()
+
+    def _is_native_ext(fp):
+        n = Path(fp).name.lower()
+        return n.endswith((".dll", ".so", ".dylib")) or bool(re.search(r"\.so(\.\d+)+$", n))
+
+    all_found = []
+    seen_out = set()
+
+    def _collect_dir(dpath, bucket):
+        for root_dir, dir_names, file_names in os.walk(dpath):
+            dir_names[:] = [d for d in dir_names if d not in EXCLUDE_DIRS]
+            for fn in sorted(file_names):
+                fp = Path(root_dir) / fn
+                if _is_native_ext(fp):
+                    bucket.append(fp.resolve())
+
+    for spec in find_lib_specs:
+        src_spec, custom_out = _split_g2rt_lib_spec(spec)
+        if not src_spec:
+            continue
+        raw_candidates = []
+        if src_spec.lower() == "auto":
+            for cand_name in ("lib", "libs", "native"):
+                cd = app_root / cand_name
+                if cd.is_dir():
+                    _collect_dir(cd, raw_candidates)
+        elif any(ch in src_spec for ch in ("*", "?", "[")):
+            pat = src_spec if os.path.isabs(src_spec) else str(app_root / src_spec)
+            for m in sorted(glob.glob(pat, recursive=True)):
+                mp = Path(m)
+                if mp.is_file() and _is_native_ext(mp):
+                    raw_candidates.append(mp.resolve())
+                elif mp.is_dir():
+                    _collect_dir(mp, raw_candidates)
+        else:
+            cand = Path(src_spec) if Path(src_spec).is_absolute() else (app_root / src_spec)
+            if cand.is_file():
+                raw_candidates.append(cand.resolve())
+            elif cand.is_dir():
+                _collect_dir(cand, raw_candidates)
+
+        spec_matched = []
+        detected_summary = []
+        for fp in dict.fromkeys(raw_candidates):
+            targets = _sys_chk.inspect_binary(fp)
+            if not targets:
+                continue
+            if _sys_chk.binary_matches_target(fp, norm_os, cur_arch):
+                out_name = _normalize_g2rt_lib_name(fp, norm_os, custom_name=custom_out)
+                spec_matched.append((fp, out_name))
+                if out_name not in seen_out:
+                    seen_out.add(out_name)
+                    all_found.append((fp, out_name))
+            else:
+                desc = "/".join(sorted({f"{o}.{a}" for o, a in targets}))
+                detected_summary.append(f"{fp.name} ({desc})")
+
+        if not spec_matched:
+            extra_hint = f" Found incompatible binaries: {', '.join(detected_summary[:6])}" if detected_summary else " No native binaries found at path."
+            msg = (
+                f"[G2RT:{norm_os}:{cur_arch}] No supporting library for this OS ({norm_os}/{cur_arch}) "
+                f"in -L='{spec}'.{extra_hint} "
+                f"Pass -IL (or --ignore-missing-libs) to skip."
+            )
+            if ignore_missing:
+                print(f"Warning: {msg}")
+            else:
+                raise RuntimeError(msg)
+
+    return all_found
+
+
 def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), rename_file=None,
-                      out_dir=None, error_mode=1):
+                      out_dir=None, error_mode=1, workers=None):
     norm_os = "macos" if str(target_os).lower().strip() == "darwin" else str(target_os).lower().strip()
     if norm_os not in ("android", "linux", "macos", "ios"):
         raise ValueError(f"[G2RT] Target OS '{norm_os}' is not supported by G2RT cross-builder.")
@@ -864,19 +1032,67 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
     runtime_url = None
     custom_pkg = None
     keystore_pem = None
+    no_default_reqs = False
+    clean_cache = False
     extra_reqs = []
-    for a in (args or ()):
-        s = str(a).strip()
-        if s.startswith(("--runtime=", "--shell=")):
+    find_lib_specs = []
+    ignore_missing_libs = False
+    args_items = list(args or ())
+    idx = 0
+    while idx < len(args_items):
+        s = str(args_items[idx]).strip()
+        low = s.lower()
+        if low.startswith(("-r=", "--rt=", "--runtime=", "--shell=")):
             runtime_path = s.split("=", 1)[1]
-        elif s.startswith(("--runtime-url=", "--shell-url=")):
+        elif low in ("-r", "--rt", "--runtime", "--shell") and idx + 1 < len(args_items):
+            runtime_path = str(args_items[idx + 1]).strip()
+            idx += 1
+        elif low.startswith(("-ru=", "--rt-url=", "--runtime-url=", "--shell-url=")):
             runtime_url = s.split("=", 1)[1]
-        elif s.startswith("--package-id="):
+        elif low in ("-ru", "--rt-url", "--runtime-url", "--shell-url") and idx + 1 < len(args_items):
+            runtime_url = str(args_items[idx + 1]).strip()
+            idx += 1
+        elif low.startswith(("-p=", "--pkg=", "--package-id=")):
             custom_pkg = s.split("=", 1)[1]
-        elif s.startswith("--keystore="):
+        elif low in ("-p", "--pkg", "--package-id") and idx + 1 < len(args_items):
+            custom_pkg = str(args_items[idx + 1]).strip()
+            idx += 1
+        elif low.startswith(("-k=", "--key=", "--keystore=")):
             keystore_pem = s.split("=", 1)[1]
+        elif low in ("-k", "--key", "--keystore") and idx + 1 < len(args_items):
+            keystore_pem = str(args_items[idx + 1]).strip()
+            idx += 1
+        elif low in ("-n", "--no-reqs", "--no-default-reqs"):
+            no_default_reqs = True
+        elif low in ("-cl", "--clean", "--no-cache"):
+            clean_cache = True
+        elif low in _IGNORE_MISSING_LIBS_FLAGS:
+            ignore_missing_libs = True
+        elif low in _FIND_LIBS_FLAGS:
+            if idx + 1 < len(args_items) and not str(args_items[idx + 1]).strip().startswith("-"):
+                val = str(args_items[idx + 1]).strip()
+                idx += 1
+            else:
+                val = "auto"
+            for part in re.split(r"[;,]", val):
+                p = part.strip().strip("'\"")
+                if p:
+                    find_lib_specs.append(p)
+        elif any(low.startswith(flg + "=") for flg in _FIND_LIBS_FLAGS):
+            val = s.split("=", 1)[1].strip() or "auto"
+            for part in re.split(r"[;,]", val):
+                p = part.strip().strip("'\"")
+                if p:
+                    find_lib_specs.append(p)
         elif not s.startswith("-"):
             extra_reqs.append(s)
+        idx += 1
+    find_lib_specs = list(dict.fromkeys(find_lib_specs))
+
+    if clean_cache:
+        for cdir in (WHEEL_CACHE_DIR, DATA_CACHE_DIR):
+            if cdir.is_dir():
+                shutil.rmtree(cdir, ignore_errors=True)
 
     target_arches = normalize_arch_list(norm_os, arch)
     app_root = Path.cwd().resolve()
@@ -898,7 +1114,7 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
         print(f"[G2RT:{norm_os}] Compiled {mod_count} modules ({vault_path.stat().st_size // 1024} KB).")
 
         # Include core pyaudiogaming dependencies automatically (Android already bundles pycryptodome/cryptography/polib natively in Chaquopy!)
-        if "--no-default-reqs" not in [str(a).strip() for a in (args or ())]:
+        if not no_default_reqs:
             default_reqs_by_os = {
                 "android": [],
                 "linux": ["pygame", "pycryptodome", "cryptography", "polib"],
@@ -914,7 +1130,7 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
         data_zip, data_hash = build_data_zip(app_root, data, work_dir / "data.zip")
         version_hash = f"{code_hash}_{data_hash}"
 
-        for cur_arch in target_arches:
+        def _build_one_arch(cur_arch):
             t0 = time.time()
             profile = ARCH_PROFILES[(norm_os, cur_arch)]
             rt_file = _resolve_runtime_file(norm_os, cur_arch, runtime_path=runtime_path, runtime_base_url=runtime_url)
@@ -925,6 +1141,10 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
                 site_dir, android_so_map = fetch_cross_wheels(norm_os, cur_arch, extra_reqs, work_dir)
 
             print(f"[G2RT:{norm_os}:{cur_arch}] Step 4/4: Packaging distributable...")
+            extra_libs = _discover_g2rt_extra_libs(find_lib_specs, app_root, norm_os, cur_arch, ignore_missing=ignore_missing_libs)
+            if extra_libs:
+                names_log = [f"{p.name}->{on}" if p.name != on else on for p, on in extra_libs]
+                print(f"[G2RT:{norm_os}:{cur_arch}] Bundling {len(extra_libs)} extra native lib(s) via -L: {', '.join(names_log)}")
             suffix = profile["suffix"]
             if norm_os == "android":
                 fname = f"{base_out_name}.apk" if len(target_arches) == 1 else f"{base_out_name}_{cur_arch}.apk"
@@ -933,24 +1153,28 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
                     rt_file, out_file, app_name, bundle_id, entry_mod, vault_path, vault_key_hex,
                     version_hash, arch=cur_arch, data_zip=data_zip, site_dir=site_dir,
                     android_so_map=android_so_map, error_mode=error_mode, keystore_pem=keystore_pem,
+                    extra_libs=extra_libs,
                 )
             elif norm_os == "linux":
                 out_file = target_dist / f"{base_out_name}_{suffix}"
                 result = stuff_linux(
                     rt_file, out_file, app_name, entry_mod, vault_path, vault_key_hex,
                     version_hash, arch=cur_arch, data_zip=data_zip, site_dir=site_dir, error_mode=error_mode,
+                    extra_libs=extra_libs,
                 )
             elif norm_os == "macos":
                 out_file = target_dist / f"{base_out_name}_{suffix}"
                 result = stuff_macos(
                     rt_file, out_file, app_name, bundle_id, entry_mod, vault_path, vault_key_hex,
                     version_hash, arch=cur_arch, data_zip=data_zip, site_dir=site_dir, error_mode=error_mode,
+                    extra_libs=extra_libs,
                 )
             elif norm_os == "ios":
                 out_file = target_dist / f"{base_out_name}_{suffix}"
                 result = stuff_ios(
                     rt_file, out_file, app_name, bundle_id, entry_mod, vault_path, vault_key_hex,
                     version_hash, arch=cur_arch, data_zip=data_zip, site_dir=site_dir, error_mode=error_mode,
+                    extra_libs=extra_libs,
                 )
 
             print("=" * 60)
@@ -959,6 +1183,23 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
             if norm_os == "ios":
                 print(" Note: iOS .ipa is unsigned. Install via Sideloadly/AltStore or sign with zsign/rcodesign.")
             print("=" * 60)
+            return result
+
+        if len(target_arches) > 1:
+            from pyaudiogaming import worker as _pyag_worker
+            safe_w = _pyag_worker.recommended_workers(task_count=len(target_arches), requested=workers, memory_per_task_mb=768, max_cap=4)
+            if safe_w > 1:
+                print(f"[G2RT:{norm_os}] Parallelizing {len(target_arches)} arch builds across {safe_w} worker(s) via worker.TaskPool...")
+                with _pyag_worker.TaskPool(mode="thread", max_workers=safe_w) as pool:
+                    handles = [(a, pool.submit(_build_one_arch, a, tag=f"{norm_os}.{a}")) for a in target_arches]
+                    for _a, h in handles:
+                        pool.wait(h)
+            else:
+                for cur_arch in target_arches:
+                    _build_one_arch(cur_arch)
+        else:
+            for cur_arch in target_arches:
+                _build_one_arch(cur_arch)
 
         return True
     finally:

@@ -4,9 +4,11 @@
 # Supports Windows, Linux, macOS, Android, and iOS.
 
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
+import ctypes
 import multiprocessing
 import os
 import pickle
+import subprocess
 import sys
 import threading
 
@@ -19,6 +21,8 @@ __all__ = [
 	"SharedState",
 	"detect_best_mode",
 	"enable_freeze_support",
+	"get_system_resources",
+	"recommended_workers",
 ]
 
 _FREEZE_SUPPORT_CALLED = False
@@ -33,6 +37,107 @@ def enable_freeze_support():
 			multiprocessing.freeze_support()
 		except Exception:
 			pass
+
+
+def get_system_resources() -> dict:
+	"""Inspect host CPU count and available/total RAM (MB) without external dependencies."""
+	cpu_count = os.cpu_count() or 2
+	total_mb = 0
+	avail_mb = 0
+	mem_load_pct = 0
+
+	if os.name == "nt":
+		try:
+			class _MEMORYSTATUSEX(ctypes.Structure):
+				_fields_ = [
+					("dwLength", ctypes.c_ulong),
+					("dwMemoryLoad", ctypes.c_ulong),
+					("ullTotalPhys", ctypes.c_ulonglong),
+					("ullAvailPhys", ctypes.c_ulonglong),
+					("ullTotalPageFile", ctypes.c_ulonglong),
+					("ullAvailPageFile", ctypes.c_ulonglong),
+					("ullTotalVirtual", ctypes.c_ulonglong),
+					("ullAvailVirtual", ctypes.c_ulonglong),
+					("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+				]
+			stat = _MEMORYSTATUSEX()
+			stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+			if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+				total_mb = int(stat.ullTotalPhys // (1024 * 1024))
+				avail_mb = int(stat.ullAvailPhys // (1024 * 1024))
+				mem_load_pct = int(stat.dwMemoryLoad)
+		except Exception:
+			pass
+	elif sys.platform.startswith("linux"):
+		try:
+			meminfo = {}
+			with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as f:
+				for line in f:
+					parts = line.split()
+					if len(parts) >= 2 and parts[1].isdigit():
+						meminfo[parts[0].rstrip(":")] = int(parts[1])
+			total_kb = meminfo.get("MemTotal", 0)
+			avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+			total_mb = total_kb // 1024
+			avail_mb = avail_kb // 1024
+			if total_mb > 0:
+				mem_load_pct = int(round((1.0 - (avail_mb / total_mb)) * 100))
+		except Exception:
+			pass
+	elif sys.platform == "darwin":
+		try:
+			out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
+			if out.isdigit():
+				total_mb = int(out) // (1024 * 1024)
+				avail_mb = total_mb // 2
+		except Exception:
+			pass
+
+	return {
+		"cpu_count": cpu_count,
+		"total_ram_mb": total_mb,
+		"avail_ram_mb": avail_mb,
+		"mem_load_pct": mem_load_pct,
+	}
+
+
+def recommended_workers(task_count: int = None, requested=None, memory_per_task_mb: int = 768, max_cap: int = 4) -> int:
+	"""Compute a safe worker count based on host CPU cores & free RAM so heavy tasks never freeze/crash the PC."""
+	res = get_system_resources()
+	cpu = max(1, int(res["cpu_count"] or 2))
+	avail_mb = int(res["avail_ram_mb"] or 0)
+	mem_load = int(res["mem_load_pct"] or 0)
+
+	# Leave headroom for OS/UI: <=2 cores -> 1 worker; 3-4 cores -> 2; 6-8 -> 3-4; capped by max_cap
+	if cpu <= 2:
+		safe_cpu = 1
+	elif cpu <= 4:
+		safe_cpu = 2
+	else:
+		safe_cpu = min(max_cap, max(2, cpu // 2))
+
+	if requested is not None and str(requested).strip().lower() not in ("", "none", "null", "auto"):
+		try:
+			req_val = int(requested)
+			if req_val > 0:
+				# Respect user request, but still never exceed total CPU cores
+				safe_cpu = max(1, min(req_val, cpu))
+		except (TypeError, ValueError):
+			pass
+
+	# Guard against low free RAM (keep at least 1024 MB free for OS)
+	safe_ram = safe_cpu
+	if avail_mb > 0:
+		if mem_load >= 88 or avail_mb < max(1200, memory_per_task_mb):
+			safe_ram = 1
+		else:
+			usable_mb = max(0, avail_mb - 1024)
+			safe_ram = max(1, usable_mb // max(256, int(memory_per_task_mb)))
+
+	workers = max(1, min(safe_cpu, safe_ram))
+	if task_count is not None:
+		workers = max(1, min(workers, int(task_count)))
+	return workers
 
 
 def _supports_multiprocessing() -> bool:
@@ -255,8 +360,7 @@ class TaskPool:
 
 	def __init__(self, mode: str = "auto", max_workers: int = None):
 		self.mode = detect_best_mode(mode)
-		cpu = os.cpu_count() or 2
-		self.max_workers = max(1, int(max_workers or min(4, cpu)))
+		self.max_workers = max(1, int(max_workers or recommended_workers()))
 		self._proc_pool = None
 		self._thread_pool = None
 		self._handles = []

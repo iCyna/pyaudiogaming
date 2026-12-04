@@ -39,7 +39,7 @@ BASS_POS_BYTE = getattr(bass, 'BASS_POS_BYTE', 0)
 
 # Global states, limits & caches
 PCM_LIMIT, CACHE_LIMIT, SYNC_PRELOAD_LIMIT, MMAP_LIMIT = 100 * 1024 * 1024, 256 * 1024 * 1024, 2 * 1024 * 1024, 128 * 1024 * 1024
-sound_initialized, master_output, default_mixer, last_channel, _clean_counter = False, None, None, None, 0
+sound_initialized, master_output, master_limiter_dsp, default_mixer, last_channel, _clean_counter = False, None, 0, None, None, 0
 loaded_plugins = {}
 DEFAULT_CODEC_PLUGINS = ("bassflac", "bassopus", "bass_aac", "bass_alac", "basswma", "bass_mpc", "bassmidi")
 preload_mutex = threading.RLock()
@@ -495,24 +495,25 @@ def load_codec_plugins(names=None):
 
 
 def init_sound(dev=-1, freq=44100, period=10, bbuffer=500, flags=0, clsid=None):
-	global sound_initialized, master_output
+	global sound_initialized, master_output, master_limiter_dsp
 	if sound_initialized: return True
-	# Configure direct hardware/OS mixing pipeline without intermediate master mixer latency
+	# Configure unified Float32 Master Mixer + low-latency updates (no WASAPI clipping)
 	if _IS_WIN: bass.BASS_SetConfig(BASS_CONFIG_DEV_DEFAULT, 1)
-	bass.BASS_SetConfig(BASS_CONFIG_FLOATDSP, 1)
+	#bass.BASS_SetConfig(BASS_CONFIG_UPDATETHREADS, 2)
 	bass.BASS_SetConfig(getattr(bass, "BASS_CONFIG_SRC", 43), 4)  # 32-point sinc resampling for crisp TTS & audio
 	bass.BASS_SetConfig(BASS_CONFIG_ASYNCFILE_BUFFER, 262144)
 	bass.BASS_SetConfig(BASS_CONFIG_DEV_PERIOD, period)
-	bass.BASS_SetConfig(BASS_CONFIG_BUFFER, max(100, bbuffer))
+	bass.BASS_SetConfig(BASS_CONFIG_BUFFER, bbuffer)
 	if bass.BASS_Init(dev, freq, flags, None, clsid) or (bass.BASS_ErrorGetCode() == 14 and bass.BASS_SetDevice(dev if dev != -1 else bass.BASS_GetDevice())):
-		sound_initialized, master_output = True, None
+		# Master Mixer da tat: am thanh phat truc tiep nhu ban goc
+		sound_initialized, master_output, master_limiter_dsp = True, None, 0
 		bass.BASS_GetVersion(); bass_fx.BASS_FX_GetVersion()
 		return True
 	err = bass.BASS_ErrorGetCode()
 	raise RuntimeError(f"BASS_Init failed for device {dev}: [{err} - {ERROR_MAP.get(err, 'UNKNOWN')}]")
 
 def shutdown_sound():
-	global sound_initialized, master_output, last_channel
+	global sound_initialized, master_output, master_limiter_dsp, last_channel
 	if not sound_initialized: return True
 	for obj in list(global_buffer.hSound_poolbuffers.values()): obj.close()
 	for obj in list(global_buffer.hrecordthreadbuffers.values()): obj.close()
@@ -521,6 +522,19 @@ def shutdown_sound():
 		ch = last_channel.channel
 		unregister_hstream(last_channel)
 		if ch: bass.BASS_StreamFree(ch)
+	if master_output is not None:
+		try:
+			if master_output.channel and master_limiter_dsp:
+				try:
+					from . import pybass_hrtf
+					pybass_hrtf.BASS_HRTF_DetachMasterLimiter(master_output.channel)
+				except Exception:
+					pass
+			master_output.free()
+		except Exception:
+			pass
+		master_output = None
+	master_limiter_dsp = 0
 	clear_all_buffers()
 	try: bass.BASS_PluginFree(0)
 	except Exception: pass

@@ -47,10 +47,29 @@ def is_hrtf_ready():
 	return _hrtf_sample_rate is not None
 
 
+def _ensure_master_limiter():
+	"""Attach native C Lookahead True-Peak Limiter onto master_output once HRTF DLL is loaded."""
+	if _hrtf is None or control.master_output is None:
+		return 0
+	ch = getattr(control.master_output, "channel", 0)
+	if not ch:
+		return 0
+	if control.master_limiter_dsp:
+		return control.master_limiter_dsp
+	try:
+		h = int(_hrtf.BASS_HRTF_AttachMasterLimiter(int(ch), 0.96, 3.0, 55.0) or 0)
+		if h:
+			control.master_limiter_dsp = h
+		return h
+	except Exception:
+		return 0
+
+
 def _initialize_hrtf(sample_rate=None, frame_size=None):
 	# Initialize native HRTF addon on demand (thread-safe for background prewarm)
 	global _hrtf, _hrtf_sample_rate, _hrtf_frame_size
 	if _hrtf is not None and _hrtf_sample_rate is not None and frame_size is None:
+		_ensure_master_limiter()
 		return _hrtf
 	with _hrtf_lock:
 		if _hrtf is None:
@@ -65,7 +84,31 @@ def _initialize_hrtf(sample_rate=None, frame_size=None):
 			if not _hrtf.BASS_HRTF_InitEx(int(sample_rate), os.fsencode(system.get_path("bass")), os.fsencode(system.get_path("phonon")), None, 0x040500, frameSize=_hrtf_frame_size):
 				raise RuntimeError("BASS_HRTF_Init failed; check bass_hrtf and phonon libraries")
 			_hrtf_sample_rate = int(sample_rate)
+	_ensure_master_limiter()
 	return _hrtf
+
+
+def set_hrtf_tone_profile(profile="warm"):
+	"""Select HRTF tone profile: 'warm' (0, default), 'natural' (1), 'crisp' (2), or 'raw' (3)."""
+	hrtf_lib = _initialize_hrtf()
+	if isinstance(profile, str):
+		p_map = {
+			"warm": hrtf_lib.BASS_HRTF_TONE_WARM,
+			"natural": hrtf_lib.BASS_HRTF_TONE_NATURAL,
+			"crisp": hrtf_lib.BASS_HRTF_TONE_CRISP,
+			"raw": hrtf_lib.BASS_HRTF_TONE_RAW,
+		}
+		p_val = p_map.get(profile.strip().lower(), hrtf_lib.BASS_HRTF_TONE_WARM)
+	else:
+		p_val = int(profile)
+	hrtf_lib.BASS_HRTF_SetToneProfile(p_val)
+	return int(hrtf_lib.BASS_HRTF_GetToneProfile())
+
+
+def get_hrtf_tone_profile():
+	if _hrtf is not None:
+		return int(_hrtf.BASS_HRTF_GetToneProfile())
+	return 0
 
 
 def prewarm_hrtf_async(sample_rate=None, delay=0.0):
@@ -116,6 +159,9 @@ def clear_hrtf_env_boxes():
 def set_hrtf_auto_raycast(enabled=True):
 	_initialize_hrtf().BASS_HRTF_EnvSetAutoRaycast(1 if enabled else 0)
 
+def set_hrtf_auto_headroom(enabled=True):
+	_initialize_hrtf().BASS_HRTF_SetAutoHeadroom(1 if enabled else 0)
+
 def get_global_sound(): return _global_sound
 
 def set_global_sound(value):
@@ -165,10 +211,11 @@ class _Devices:
 
 class OutputManager(_Devices):
 	# Unified Output Device manager with direct instance-based device switching
-	def __init__(self, device=-1, frequency=44100, period=10, bbuffer=500, flags=0, clsid=None):
+	def __init__(self, device=-1, frequency=44100, period=10, bbuffer=250, flags=0, clsid=None):
 		self._device, self.frequency, self.period, self.bbuffer, self.flags, self.clsid = device, frequency, period, bbuffer, flags, clsid
 		control.init_sound(dev=device, freq=frequency, period=period, bbuffer=bbuffer, flags=flags, clsid=clsid)
 		self.master_mixer = control.master_output
+		_ensure_master_limiter()
 		self._saved_volume = getattr(buffer.hAudiobuffers.get("output"), "_saved_volume", None)
 
 	def start(self): return bool(bass.BASS_Start())
@@ -176,11 +223,14 @@ class OutputManager(_Devices):
 	def stop(self): return bool(bass.BASS_Stop())
 
 	def free(self):
+		global _hrtf_sample_rate, _hrtf_prewarm_started
 		self._focus(True)
+		res = control.shutdown_sound()
 		if _hrtf is not None:
 			try: _hrtf.BASS_HRTF_Free()
 			except Exception: pass
-		res = control.shutdown_sound()
+		_hrtf_sample_rate = None
+		_hrtf_prewarm_started = False
 		if buffer.hAudiobuffers.get("output") is self: buffer.hAudiobuffers.pop("output", None)
 		return res
 
@@ -199,6 +249,9 @@ class OutputManager(_Devices):
 		if not bass.BASS_Init(dev_idx, self.frequency, self.flags, None, self.clsid) and bass.BASS_ErrorGetCode() != 14: return False
 		if not bass.BASS_SetDevice(dev_idx if dev_idx != -1 else bass.BASS_GetDevice()): return False
 		actual = self.get_device()
+		if control.master_output and getattr(control.master_output, "channel", 0):
+			try: bass.BASS_ChannelSetDevice(control.master_output.channel, actual)
+			except Exception: pass
 		with control.preload_mutex:
 			for entry in control.sample_cache.values():
 				if entry[0]: bass.BASS_ChannelSetDevice(entry[0], actual)
@@ -319,7 +372,7 @@ class SoundBase:
 		self._sync_handles = {}
 		self.user_volume_offset, self.user_pan_offset, self.user_pitch_offset = 0.0, 0.0, 0.0
 		self._last_vol, self._last_pan, self._last_pitch, self._last_tempo, self._last_tone, self._last_hrtf_args = None, None, None, 100.0, 100.0, None
-		self._fade_state, self._slide3d_key, self._slide3d_start, self._slide3d_info = {}, None, 0.0, None
+		self._fade_state, self._slide3d_key, self._slide3d_start, self._slide3d_info, self._slide3d_listener = {}, None, 0.0, None, None
 
 	@property
 	def channel(self): return self.handle
@@ -396,13 +449,29 @@ class SoundBase:
 		if hasattr(target_mixer, "add_channel") and target_mixer.add_channel(raw): self.parent_mixer = target_mixer; return True
 		return False
 
+	def _attach_to_master_mixer(self):
+		"""Route non-decode, non-push streams into the global Float32 Master Mixer for synchronized mixing & limiting."""
+		m = control.master_output
+		if not m or not getattr(m, "channel", 0) or not self.handle:
+			return False
+		if self._is_decode or self._is_live_push or self.parent_mixer is m:
+			return False
+		if bassmix.BASS_Mixer_ChannelGetMixer(self.handle):
+			self.parent_mixer = m
+			return True
+		if m.add_channel(self.handle, paused=True):
+			self.parent_mixer = m
+			_ensure_master_limiter()
+			return True
+		return False
+
 	def _attach_hrtf(self, decode=None, flags=0):
 		if self._hrtf_stream: return True
 		raw = self._get_raw_channel_handle()
 		if not raw: return False
 		if decode is None:
 			decode = self._is_decode
-		out_flags = int(flags) | (control.BASS_STREAM_DECODE if decode else 0)
+		out_flags = int(flags) | (control.BASS_STREAM_DECODE if decode else control.BASS_SAMPLE_FLOAT)
 		hrtf_lib = _initialize_hrtf(frame_size=self._frame_size)
 		rendered = hrtf_lib.BASS_HRTF_StreamCreate(raw, out_flags)
 		if rendered:
@@ -765,6 +834,18 @@ class SoundBase:
 	def slide_hrtf_position(self, x, y, z, time_ms=250.0):
 		if not self._ensure_hrtf_attached(): return False
 		return bool(_initialize_hrtf().BASS_HRTF_SlidePosition(self._get_raw_channel_handle(), float(x), float(y), float(z), float(time_ms)))
+
+	def slide_hrtf_3d(self, from_x, from_y, from_z, to_x, to_y, to_z, time_ms=1000.0, mode="once", volume_step=2.5):
+		if not self._ensure_hrtf_attached(): return False
+		hrtf_lib = _initialize_hrtf()
+		m_str = str(mode or "once").strip().lower()
+		c_mode = hrtf_lib.BASS_HRTF_SLIDE_PINGPONG if m_str == "pingpong" else (hrtf_lib.BASS_HRTF_SLIDE_LOOP if m_str == "loop" else hrtf_lib.BASS_HRTF_SLIDE_ONCE)
+		return bool(hrtf_lib.BASS_HRTF_Slide3D(
+			self._get_raw_channel_handle(),
+			float(from_x), float(from_y), float(from_z),
+			float(to_x), float(to_y), float(to_z),
+			float(time_ms), int(c_mode), float(volume_step)
+		))
 
 	def slide_hrtf_attribute(self, attr, target, time_ms=250.0):
 		if not self._ensure_hrtf_attached(): return False
@@ -1171,7 +1252,12 @@ class SoundBase:
 	def is_playing(self): return self.playing
 
 	@property
-	def stopped(self): return not self.handle or bass.BASS_ChannelIsActive(self.handle) == BASS_ACTIVE_STOPPED
+	def stopped(self):
+		if not self.handle: return True
+		if bass.BASS_ChannelIsActive(self.handle) == BASS_ACTIVE_STOPPED: return True
+		if bassmix.BASS_Mixer_ChannelGetMixer(self.handle):
+			return bool((bassmix.BASS_Mixer_ChannelFlags(self.handle, 0, 0) & control.BASS_MIXER_CHAN_PAUSE) and not self.paused)
+		return False
 	@property
 	def stalled(self): return bool(self.handle and bass.BASS_ChannelIsActive(self.handle) == BASS_ACTIVE_STALLED)
 
@@ -1334,6 +1420,47 @@ class SoundBase:
 			"pos": (cx, cy, cz), "start_pan": start_pan, "start_volume": start_volume, "start_pitch": start_pitch,
 			"pan_step": pan_step, "volume_step": volume_step, "soft": soft
 		}
+		if soft or self._hrtf_stream or self._hrtf_dsp:
+			if "volume" in self._fade_state: start_volume = self.get_faded_value("volume", start_volume)
+			if "pitch" in self._fade_state: start_pitch = self.get_faded_value("pitch", start_pitch)
+			if "pan" in self._fade_state: start_pan = self.get_faded_value("pan", start_pan)
+			if not self._hrtf_stream and not self._hrtf_dsp:
+				self._ensure_hrtf_attached()
+			raw = self._get_raw_channel_handle()
+			if raw:
+				hrtf_lib = _initialize_hrtf()
+				lst_sig = (round(float(listener_x), 3), round(float(listener_y), 3), round(float(listener_z), 3), round(float(rotation), 2), round(float(volume_step), 3), bool(bilinear))
+				if is_new_slide or self._slide3d_listener != lst_sig:
+					self._slide3d_listener = lst_sig
+					self._last_hrtf_args = None
+					vol_step_c = 0.0 if volume_step <= 0 else float(volume_step)
+					dx_c, dy_c, dz_c = self._compute_rotated_delta(listener_x, listener_y, listener_z, cx, cy, cz, rotation)
+					dx_t, dy_t, dz_t = self._compute_rotated_delta(listener_x, listener_y, listener_z, tx, ty, tz, rotation)
+					if is_new_slide:
+						dist_0 = math.sqrt(dx_c * dx_c + dy_c * dy_c + dz_c * dz_c)
+						atten_0 = 1.0 if vol_step_c <= 0.0 else max(0.0, 1.0 - dist_0 * (vol_step_c / 100.0))
+						hrtf_lib.BASS_HRTF_Set3D(raw, float(dx_c), float(dy_c), float(dz_c), float(atten_0), 1 if bilinear else 0)
+					if s_mode in ("once", "group_event"):
+						rem_ms = max(0.0, float(dur_ms) - el_ms)
+						if rem_ms > 1.0:
+							hrtf_lib.BASS_HRTF_Slide3D(raw, float(dx_c), float(dy_c), float(dz_c), float(dx_t), float(dy_t), float(dz_t), float(rem_ms), hrtf_lib.BASS_HRTF_SLIDE_ONCE, vol_step_c)
+						else:
+							dist_t = math.sqrt(dx_t * dx_t + dy_t * dy_t + dz_t * dz_t)
+							atten_t = 1.0 if vol_step_c <= 0.0 else max(0.0, 1.0 - dist_t * (vol_step_c / 100.0))
+							hrtf_lib.BASS_HRTF_Set3D(raw, float(dx_t), float(dy_t), float(dz_t), float(atten_t), 1 if bilinear else 0)
+					else:
+						dx_f, dy_f, dz_f = self._compute_rotated_delta(listener_x, listener_y, listener_z, fx, fy, fz, rotation)
+						c_mode = hrtf_lib.BASS_HRTF_SLIDE_PINGPONG if s_mode == "pingpong" else hrtf_lib.BASS_HRTF_SLIDE_LOOP
+						hrtf_lib.BASS_HRTF_Slide3D(raw, float(dx_f), float(dy_f), float(dz_f), float(dx_t), float(dy_t), float(dz_t), float(dur_ms), int(c_mode), vol_step_c)
+				self._3d = (listener_x, listener_y, listener_z, cx, cy, cz)
+				f_vol = float(start_volume) + self.user_volume_offset
+				f_pan = float(start_pan) + self.user_pan_offset
+				f_pitch = float(start_pitch) + self.user_pitch_offset
+				if mix_pan_with_hrtf and pan_step != 0.0:
+					dx_m, _, _ = self._compute_rotated_delta(listener_x, listener_y, listener_z, cx, cy, cz, rotation)
+					f_pan = max(min(f_pan + dx_m * float(pan_step), float(pan_range)), -float(pan_range))
+				self.pan, self.volume, self.pitch = f_pan, f_vol, f_pitch
+				return (cx, cy, cz)
 		self.set3d(
 			listener_x, listener_y, listener_z, cx, cy, cz,
 			rotation=rotation, pan_step=pan_step, volume_step=volume_step,
@@ -1342,17 +1469,6 @@ class SoundBase:
 			start_pan=start_pan, start_volume=start_volume, start_pitch=start_pitch,
 			soft=soft, mix_pan_with_hrtf=mix_pan_with_hrtf, bilinear=bilinear
 		)
-		# Native C-level HRTF position slide (smoothly interpolates even for one-shot slide3d without per-frame polling)
-		if (soft or self._hrtf_stream or self._hrtf_dsp) and s_mode in ("once", "group_event"):
-			rem_ms = max(0.0, float(dur_ms) - el_ms)
-			if rem_ms > 0.0 and (is_new_slide or el_ms < float(dur_ms)):
-				dx_t, dy_t, dz_t = self._compute_rotated_delta(listener_x, listener_y, listener_z, tx, ty, tz, rotation)
-				raw = self._get_raw_channel_handle()
-				if raw:
-					try:
-						_initialize_hrtf().BASS_HRTF_SlidePosition(raw, float(dx_t), float(dy_t), float(dz_t), float(rem_ms))
-					except Exception:
-						pass
 		return (cx, cy, cz)
 
 	def update_slide3d(self, listener_x, listener_y, listener_z, rotation=0):
@@ -2012,10 +2128,13 @@ class sound(SoundBase):
 		self.filename, self.mono, self._is_decode, self._is_live_push, self._is_url = filename, mono, bool(decode), bool(draw), is_url
 
 		# If draw=True (real-time voice chat push stream) and mono=True, use HRTF Stream Mode so 1-ch push data renders to 2-ch stereo HRTF
+		use_master = bool(control.master_output and getattr(control.master_output, "channel", 0) and not decode and not draw)
 		need_hrtf_stream = ThreeD and (not use_dsp_hrtf or (draw and mono))
 		need_fx_wrap = bool(tempo) or bool(reverse)
-		source_decode = bool(decode) or need_hrtf_stream or need_fx_wrap
+		source_decode = bool(decode) or use_master or need_hrtf_stream or need_fx_wrap
 		if ThreeD and not draw:
+			kwargs.setdefault("float", True)
+		elif use_master:
 			kwargs.setdefault("float", True)
 
 		fl = control.parse_flags(
@@ -2080,7 +2199,7 @@ class sound(SoundBase):
 			self.handle = rev_h
 			self._reverse_handle = rev_h
 		if tempo:
-			tmp_dec = control.BASS_STREAM_DECODE if (decode or need_hrtf_stream) else 0
+			tmp_dec = control.BASS_STREAM_DECODE if (decode or use_master or need_hrtf_stream) else 0
 			tmp_h = bass_fx.BASS_FX_TempoCreate(self.handle, fx_free_src | tmp_dec)
 			if not tmp_h:
 				err = bass.BASS_ErrorGetCode(); self.close()
@@ -2092,6 +2211,7 @@ class sound(SoundBase):
 			self.freq, self.chans = ci.freq, ci.chans
 		self.store_entry = control.register_hstream(self.handle)
 		try:
+			out_decode = bool(decode) or use_master
 			if ThreeD:
 				if use_dsp_hrtf and not need_hrtf_stream:
 					# If file is 1-channel mono, wrap via _attach_hrtf so output is 2-channel stereo binaural
@@ -2109,12 +2229,14 @@ class sound(SoundBase):
 								c_path, u_fl = control.encode_path(filename)
 								self.handle = bass.BASS_MusicLoad(False, c_path, 0, 0, fl_dec | u_fl, int(self.freq)) if self._is_music else bass.BASS_StreamCreateFile(False, c_path, 0, 0, fl_dec | u_fl | control.BASS_ASYNCFILE)
 							self.store_entry = control.register_hstream(self.handle)
-						self._attach_hrtf(decode=decode)
+						self._attach_hrtf(decode=out_decode)
 					else:
 						if not self.attach_hrtf_dsp():
 							raise RuntimeError(f"Cannot attach HRTF DSP: BASS error {bass.BASS_ErrorGetCode()}")
 				else:
-					self._attach_hrtf(decode=decode)
+					self._attach_hrtf(decode=out_decode)
+			if use_master:
+				self._attach_to_master_mixer()
 		except Exception:
 			self.close(); raise
 		return int(self.get_length())
@@ -2127,8 +2249,10 @@ class sound(SoundBase):
 			self._frame_size = max(64, min(2048, int(frame_size)))
 		if isinstance(filename, os.PathLike): filename = os.fspath(filename)
 		self.filename, self.mono, self._is_decode, self._is_music = filename, mono, bool(decode), True
-		source_decode = bool(decode) or (ThreeD and not use_dsp_hrtf)
-		if ThreeD: kwargs.setdefault("float", True)
+		use_master = bool(control.master_output and getattr(control.master_output, "channel", 0) and not decode)
+		out_decode = bool(decode) or use_master
+		source_decode = out_decode or (ThreeD and not use_dsp_hrtf)
+		if ThreeD or use_master: kwargs.setdefault("float", True)
 		base_fl = (bass.BASS_MUSIC_PRESCAN if prescan else 0) | (bass.BASS_MUSIC_RAMP if ramp else 0) | bass.BASS_MUSIC_POSRESETEX
 		fl = control.parse_flags(
 			base_fl,
@@ -2156,20 +2280,24 @@ class sound(SoundBase):
 				if not self.attach_hrtf_dsp():
 					raise RuntimeError(f"Cannot attach HRTF DSP to HMUSIC: BASS error {bass.BASS_ErrorGetCode()}")
 			else:
-				self._attach_hrtf(decode=decode)
+				self._attach_hrtf(decode=out_decode)
+		if use_master:
+			self._attach_to_master_mixer()
 		return int(self.get_length())
 
 	def load(self, filename="", mono=False, ThreeD=False, decode=False, use_dsp_hrtf=True, frame_size=None, **kwargs):
-		# Load sample via control.get_cached_sample (using BASS_SAMCHAN_STREAM) with native HSAMPLE + HRTF support
+		# Load sample via control.get_cached_sample (using BASS_SAMCHAN_STREAM) with native HSAMPLE + HRTF + Master Mixer support
 		if self.handle: self.close()
 		buffer.hSound_poolbuffers[self.sound_token] = self
 		if frame_size is not None:
 			self._frame_size = max(64, min(2048, int(frame_size)))
 		if isinstance(filename, os.PathLike): filename = os.fspath(filename)
 		self.filename, self.mono, self._is_decode = filename, mono, bool(decode)
-		if ThreeD: kwargs.setdefault("float", True)
+		use_master = bool(control.master_output and getattr(control.master_output, "channel", 0) and not decode)
+		out_decode = bool(decode) or use_master
+		if ThreeD or use_master: kwargs.setdefault("float", True)
 		fl = control.parse_flags(0, mono=mono, **kwargs)
-		need_decode_chan = bool(decode) or (ThreeD and not use_dsp_hrtf)
+		need_decode_chan = out_decode or (ThreeD and not use_dsp_hrtf)
 		ch_flags = control.BASS_SAMCHAN_STREAM | (control.BASS_STREAM_DECODE if need_decode_chan else 0)
 		smp, ch, keep_ref, is_cached = control.get_cached_sample(filename, flags=fl, max_chans=64, chan_flags=ch_flags)
 		if not ch:
@@ -2182,9 +2310,9 @@ class sound(SoundBase):
 			self.freq, self.chans = ci.freq, ci.chans
 		self.store_entry = control.register_hstream(self.handle)
 		if ThreeD:
-			if use_dsp_hrtf and self.chans == 2 and not need_decode_chan:
+			if use_dsp_hrtf and self.chans == 2 and not decode:
 				if not self.attach_hrtf_dsp():
-					self._attach_hrtf(decode=decode)
+					self._attach_hrtf(decode=out_decode)
 			else:
 				if not (ci.flags & control.BASS_STREAM_DECODE) and self._sample_handle:
 					 dec_ch = bass.BASS_SampleGetChannel(self._sample_handle, control.BASS_SAMCHAN_STREAM | control.BASS_STREAM_DECODE)
@@ -2193,34 +2321,45 @@ class sound(SoundBase):
 						 control.unregister_hstream(self.store_entry)
 						 self.handle = dec_ch
 						 self.store_entry = control.register_hstream(self.handle)
-				self._attach_hrtf(decode=decode)
+				self._attach_hrtf(decode=out_decode)
+		if use_master:
+			self._attach_to_master_mixer()
 		return True
 
 	def play(self, reset_loop=True):
 		if not self.handle: return False
 		target = self.dedata if self.dedata else self.handle
+		in_mixer = bool(bassmix.BASS_Mixer_ChannelGetMixer(self.handle))
 		if reset_loop:
 			bass.BASS_ChannelFlags(target, 0, control.BASS_SAMPLE_LOOP)
 			if self.dedata: bass.BASS_ChannelFlags(self.handle, 0, control.BASS_SAMPLE_LOOP)
-		if bass.BASS_ChannelIsActive(self.handle) != BASS_ACTIVE_PLAYING and self.dedata and not self._is_live_push:
-			bass.BASS_ChannelSetPosition(self.dedata, 0, control.BASS_POS_BYTE)
-		self.paused = False
-		if bassmix.BASS_Mixer_ChannelGetMixer(self.handle):
-			if bass.BASS_ChannelIsActive(self.handle) != BASS_ACTIVE_PLAYING and not self._is_live_push:
+			if in_mixer: bassmix.BASS_Mixer_ChannelFlags(self.handle, 0, control.BASS_SAMPLE_LOOP)
+		if bass.BASS_ChannelIsActive(self.handle) != BASS_ACTIVE_PLAYING:
+			if self.dedata and not self._is_live_push:
+				bass.BASS_ChannelSetPosition(self.dedata, 0, control.BASS_POS_BYTE)
+			if (self._hrtf_stream or self._hrtf_dsp) and _hrtf:
+				_hrtf.BASS_HRTF_Reset(self._get_raw_channel_handle())
+			if in_mixer:
 				bassmix.BASS_Mixer_ChannelSetPosition(self.handle, 0, control.BASS_POS_BYTE)
+		self.paused = False
+		if in_mixer:
 			bassmix.BASS_Mixer_ChannelFlags(self.handle, 0, control.BASS_MIXER_CHAN_PAUSE)
 			return True
 		return bool(control.bass_call(bass.BASS_ChannelPlay, self.handle, False, check_error=True))
 
 	def play_looped(self):
-		# Apply BASS_SAMPLE_LOOP to both underlying decode source and wrapper handle
+		# Apply BASS_SAMPLE_LOOP to both underlying decode source and wrapper/mixer handle
 		if not self.handle: return False
 		target = self.dedata if self.dedata else self.handle
 		bass.BASS_ChannelFlags(target, control.BASS_SAMPLE_LOOP, control.BASS_SAMPLE_LOOP)
-		if self.dedata: bass.BASS_ChannelFlags(self.handle, control.BASS_SAMPLE_LOOP, control.BASS_SAMPLE_LOOP)
+		if self.dedata:
+			bass.BASS_ChannelFlags(self.handle, control.BASS_SAMPLE_LOOP, control.BASS_SAMPLE_LOOP)
+		elif bassmix.BASS_Mixer_ChannelGetMixer(self.handle):
+			bassmix.BASS_Mixer_ChannelFlags(self.handle, control.BASS_SAMPLE_LOOP, control.BASS_SAMPLE_LOOP)
 		return self.play(reset_loop=False)
 
 	def stop(self):
+		self.paused = False
 		if self.handle:
 			if bassmix.BASS_Mixer_ChannelGetMixer(self.handle):
 				bassmix.BASS_Mixer_ChannelFlags(self.handle, control.BASS_MIXER_CHAN_PAUSE, control.BASS_MIXER_CHAN_PAUSE)
@@ -2242,6 +2381,7 @@ class sound(SoundBase):
 		self.clear_syncs()
 		self.stop_loudness()
 		self.stop_encode()
+		if self.parent_mixer: self.set_mixer(None)
 		if self._pitch_shift_fx and self.handle:
 			try: bass.BASS_ChannelRemoveFX(self.handle, self._pitch_shift_fx)
 			except Exception: pass
@@ -2249,7 +2389,6 @@ class sound(SoundBase):
 		self.remove_all_fx()
 		self.detach_hrtf_dsp()
 		if self.store_entry: control.unregister_hstream(self.store_entry); self.store_entry = None
-		if self.parent_mixer: self.set_mixer(None)
 		if self._sample_handle:
 			if self.handle:
 				bass.BASS_ChannelStop(self.handle)
@@ -2271,7 +2410,7 @@ class sound(SoundBase):
 		self._tempo_handle, self._reverse_handle = None, None
 		self._sample_cached, self._hrtf_stream, self._is_music, self._is_decode, self._is_live_push, self._is_url, self.paused = False, False, False, False, False, False, False
 		self._last_vol, self._last_pan, self._last_pitch, self._last_tempo, self._last_tone, self._last_hrtf_args = None, None, None, 100.0, 100.0, None
-		self._fade_state.clear(); self._slide3d_key, self._slide3d_info = None, None
+		self._fade_state.clear(); self._slide3d_key, self._slide3d_info, self._slide3d_listener = None, None, None
 		self.active_fx_handles.clear(); self.active_steam_fx.clear(); self._fx_param_cache.clear()
 		buffer.hSound_poolbuffers.pop(self.sound_token, None)
 
