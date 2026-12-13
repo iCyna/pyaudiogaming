@@ -170,44 +170,56 @@ def unpack_toolkit_to_cache(toolkit_archive, cache_dir, target_runtime=None):
     if not manifests:
         raise RuntimeError(f"Invalid toolkit archive (missing manifests.json): {toolkit_archive}")
 
+    import threading
     rt_to_build = [target_runtime] if target_runtime else list(manifests.keys())
     for rn in rt_to_build:
         out_path = cache_dir / rn
         if out_path.is_file():
             continue
         spec = manifests[rn]
-        tmp_path = out_path.with_suffix(out_path.suffix + ".part")
-        if spec["format"] == "targz":
-            with tarfile.open(tmp_path, "w:gz", compresslevel=1) as tout:
-                for e in spec["entries"]:
-                    ti = tarfile.TarInfo(name=e["n"])
-                    ti.mode = e["m"]
-                    ti.mtime = 1735689600
-                    if e["t"] == "f":
-                        raw = blobs[e["h"]]
-                        ti.size = len(raw)
-                        tout.addfile(ti, io.BytesIO(raw))
-                    elif e["t"] == "l":
-                        ti.type = tarfile.SYMTYPE
-                        ti.linkname = e["lnk"]
-                        tout.addfile(ti)
-                    elif e["t"] == "d":
-                        ti.type = tarfile.DIRTYPE
-                        tout.addfile(ti)
-        else:
-            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
-                for e in spec["entries"]:
-                    zi = zipfile.ZipInfo(e["n"])
-                    zi.date_time = (2025, 1, 1, 0, 0, 0)
-                    zi.external_attr = e["a"]
-                    zi.create_system = e.get("cs", 3)
-                    if e["t"] == "d":
-                        zout.writestr(zi, b"")
-                    else:
-                        comp = e.get("c", zipfile.ZIP_DEFLATED)
-                        zi.compress_type = comp
-                        zout.writestr(zi, blobs[e["h"]], compress_type=comp)
-        shutil.move(str(tmp_path), str(out_path))
+        tmp_path = out_path.with_name(f"{out_path.name}.{os.getpid()}_{threading.get_ident()}.part")
+        try:
+            if spec["format"] == "targz":
+                with tarfile.open(tmp_path, "w:gz", compresslevel=1) as tout:
+                    for e in spec["entries"]:
+                        ti = tarfile.TarInfo(name=e["n"])
+                        ti.mode = e["m"]
+                        ti.mtime = 1735689600
+                        if e["t"] == "f":
+                            raw = blobs[e["h"]]
+                            ti.size = len(raw)
+                            tout.addfile(ti, io.BytesIO(raw))
+                        elif e["t"] == "l":
+                            ti.type = tarfile.SYMTYPE
+                            ti.linkname = e["lnk"]
+                            tout.addfile(ti)
+                        elif e["t"] == "d":
+                            ti.type = tarfile.DIRTYPE
+                            tout.addfile(ti)
+            else:
+                with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zout:
+                    for e in spec["entries"]:
+                        zi = zipfile.ZipInfo(e["n"])
+                        zi.date_time = (2025, 1, 1, 0, 0, 0)
+                        zi.external_attr = e["a"]
+                        zi.create_system = e.get("cs", 3)
+                        if e["t"] == "d":
+                            zout.writestr(zi, b"")
+                        else:
+                            comp = e.get("c", zipfile.ZIP_DEFLATED)
+                            zi.compress_type = comp
+                            zout.writestr(zi, blobs[e["h"]], compress_type=comp)
+            try:
+                os.replace(str(tmp_path), str(out_path))
+            except OSError:
+                if not out_path.is_file():
+                    shutil.move(str(tmp_path), str(out_path))
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 
     print(f"[G2RT] Runtime initialized ({time.time() - t0:.1f}s).")
     return (cache_dir / target_runtime) if target_runtime else cache_dir

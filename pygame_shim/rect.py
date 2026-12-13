@@ -131,6 +131,38 @@ class Rect:
         self.right, self.bottom = int(val[0]), int(val[1])
 
     @property
+    def midtop(self):
+        return (self.centerx, self.y)
+
+    @midtop.setter
+    def midtop(self, val):
+        self.centerx, self.y = int(val[0]), int(val[1])
+
+    @property
+    def midbottom(self):
+        return (self.centerx, self.bottom)
+
+    @midbottom.setter
+    def midbottom(self, val):
+        self.centerx, self.bottom = int(val[0]), int(val[1])
+
+    @property
+    def midleft(self):
+        return (self.x, self.centery)
+
+    @midleft.setter
+    def midleft(self, val):
+        self.x, self.centery = int(val[0]), int(val[1])
+
+    @property
+    def midright(self):
+        return (self.right, self.centery)
+
+    @midright.setter
+    def midright(self, val):
+        self.right, self.centery = int(val[0]), int(val[1])
+
+    @property
     def size(self):
         return (self.width, self.height)
 
@@ -176,6 +208,53 @@ class Rect:
             and self.y < o.y + o.height
             and self.y + self.height > o.y
         )
+
+    def union(self, other):
+        o = other if isinstance(other, Rect) else Rect(other)
+        x1, y1 = min(self.x, o.x), min(self.y, o.y)
+        x2, y2 = max(self.right, o.right), max(self.bottom, o.bottom)
+        return Rect(x1, y1, x2 - x1, y2 - y1)
+
+    def contains(self, other):
+        o = other if isinstance(other, Rect) else Rect(other)
+        return (
+            self.x <= o.x
+            and self.y <= o.y
+            and self.right >= o.right
+            and self.bottom >= o.bottom
+        )
+
+    def normalize(self):
+        if self.width < 0:
+            self.x += self.width
+            self.width = -self.width
+        if self.height < 0:
+            self.y += self.height
+            self.height = -self.height
+
+    def clamp(self, other):
+        o = other if isinstance(other, Rect) else Rect(other)
+        x, y = self.x, self.y
+        if self.width >= o.width:
+            x = o.x + o.width // 2 - self.width // 2
+        elif x < o.x:
+            x = o.x
+        elif x + self.width > o.right:
+            x = o.right - self.width
+        if self.height >= o.height:
+            y = o.y + o.height // 2 - self.height // 2
+        elif y < o.y:
+            y = o.y
+        elif y + self.height > o.bottom:
+            y = o.bottom - self.height
+        return Rect(x, y, self.width, self.height)
+
+    def __eq__(self, other):
+        if isinstance(other, Rect):
+            return (self.x, self.y, self.width, self.height) == (other.x, other.y, other.width, other.height)
+        if isinstance(other, (tuple, list)) and len(other) == 4:
+            return (self.x, self.y, self.width, self.height) == tuple(other)
+        return NotImplemented
 
     def __len__(self):
         return 4

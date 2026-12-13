@@ -46,6 +46,7 @@ public class PygameView extends View {
 
     private final Object frameLock = new Object();
     private Bitmap currentBitmap = null;
+    private Canvas currentCanvas = null;
     private int logicalWidth = 800;
     private int logicalHeight = 600;
     private final Paint drawPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -105,9 +106,9 @@ public class PygameView extends View {
                     || currentBitmap.getWidth() != bmp.getWidth()
                     || currentBitmap.getHeight() != bmp.getHeight()) {
                 currentBitmap = Bitmap.createBitmap(bmp.getWidth(), bmp.getHeight(), Bitmap.Config.ARGB_8888);
+                currentCanvas = new Canvas(currentBitmap);
             }
-            Canvas c = new Canvas(currentBitmap);
-            c.drawBitmap(bmp, 0f, 0f, null);
+            currentCanvas.drawBitmap(bmp, 0f, 0f, null);
         }
         postInvalidate();
     }
@@ -235,8 +236,19 @@ public class PygameView extends View {
 
                 @Override
                 public void onActivityDestroyed(Activity a) {
-                    if (a == hostActivity && bridge != null) {
-                        bridge.onQuit();
+                    if (a == hostActivity) {
+                        if (bridge != null) {
+                            bridge.onQuit();
+                        }
+                        try {
+                            Application curApp = a.getApplication();
+                            if (curApp != null && lifecycleCallbacks != null) {
+                                curApp.unregisterActivityLifecycleCallbacks(lifecycleCallbacks);
+                                lifecycleCallbacks = null;
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        hostActivity = null;
                     }
                 }
             };
@@ -493,7 +505,7 @@ public class PygameView extends View {
                     int pid = event.getPointerId(i);
                     float nx = Math.max(0f, Math.min(1f, event.getX(i) / vw));
                     float ny = Math.max(0f, Math.min(1f, event.getY(i) / vh));
-                    b.onTouch(2, pid, nx, ny, (int) (nx * lw), (int) (ny * lh), 0);
+                    b.onTouch(2, pid, nx, ny, (int) (nx * lw), (int) (ny * lh), count - 1 - i);
                 }
             } else {
                 int idx = event.getActionIndex();

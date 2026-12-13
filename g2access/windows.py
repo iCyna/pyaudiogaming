@@ -274,33 +274,44 @@ class NVDAProvider(Provider):
 	priority = 10
 
 	def __init__(self):
-		self.lib = load_native_lib("nvdaControllerClient32.dll", "nvdaControllerClient64.dll")
-		if self.lib is not None:
-			try:
-				self.lib.nvdaController_speakText.argtypes = (ctypes.c_wchar_p,)
-				self.lib.nvdaController_brailleMessage.argtypes = (ctypes.c_wchar_p,)
-			except Exception:
-				pass
+		self.lib = None
+		self._loaded = False
+
+	def _ensure(self):
+		if not self._loaded:
+			self._loaded = True
+			self.lib = load_native_lib("nvdaControllerClient32.dll", "nvdaControllerClient64.dll")
+			if self.lib is not None:
+				try:
+					self.lib.nvdaController_speakText.argtypes = (ctypes.c_wchar_p,)
+					self.lib.nvdaController_brailleMessage.argtypes = (ctypes.c_wchar_p,)
+				except Exception:
+					pass
+		return self.lib
 
 	def is_active(self):
-		if self.lib is None: return False
-		try: return self.lib.nvdaController_testIfRunning() == 0
+		lib = self._ensure()
+		if lib is None: return False
+		try: return lib.nvdaController_testIfRunning() == 0
 		except Exception: return False
 
 	def speak(self, text, interrupt=False):
-		if self.lib is None: return
+		lib = self._ensure()
+		if lib is None: return
 		if interrupt: self.silence()
-		try: self.lib.nvdaController_speakText(str(text))
+		try: lib.nvdaController_speakText(str(text))
 		except Exception: pass
 
 	def braille(self, text):
-		if self.lib is None: return
-		try: self.lib.nvdaController_brailleMessage(str(text))
+		lib = self._ensure()
+		if lib is None: return
+		try: lib.nvdaController_brailleMessage(str(text))
 		except Exception: pass
 
 	def silence(self):
-		if self.lib is None: return
-		try: self.lib.nvdaController_cancelSpeech()
+		lib = self._ensure()
+		if lib is None: return
+		try: lib.nvdaController_cancelSpeech()
 		except Exception: pass
 
 
@@ -309,24 +320,34 @@ class ZDSRProvider(Provider):
 	priority = 15
 
 	def __init__(self):
-		self.lib = load_native_lib("ZDSRAPI.dll", "ZDSRAPI_x64.dll")
-		if self.lib is not None:
-			try: self.lib.InitTTS(0, "")
-			except Exception: pass
+		self.lib = None
+		self._loaded = False
+
+	def _ensure(self):
+		if not self._loaded:
+			self._loaded = True
+			self.lib = load_native_lib("ZDSRAPI.dll", "ZDSRAPI_x64.dll")
+			if self.lib is not None:
+				try: self.lib.InitTTS(0, "")
+				except Exception: pass
+		return self.lib
 
 	def is_active(self):
-		if self.lib is None: return False
-		try: return self.lib.GetSpeakState() != 2
+		lib = self._ensure()
+		if lib is None: return False
+		try: return lib.GetSpeakState() != 2
 		except Exception: return False
 
 	def speak(self, text, interrupt=False):
-		if self.lib is None: return
-		try: self.lib.Speak(str(text), bool(interrupt))
+		lib = self._ensure()
+		if lib is None: return
+		try: lib.Speak(str(text), bool(interrupt))
 		except Exception: pass
 
 	def silence(self):
-		if self.lib is None: return
-		try: self.lib.StopSpeak()
+		lib = self._ensure()
+		if lib is None: return
+		try: lib.StopSpeak()
 		except Exception: pass
 
 
@@ -374,26 +395,37 @@ class SystemAccessProvider(Provider):
 	priority = 25
 
 	def __init__(self):
-		self.lib = load_native_lib("SAAPI32.dll", "SAAPI64.dll")
+		self.lib = None
+		self._loaded = False
+
+	def _ensure(self):
+		if not self._loaded:
+			self._loaded = True
+			self.lib = load_native_lib("SAAPI32.dll", "SAAPI64.dll")
+		return self.lib
 
 	def is_active(self):
-		if self.lib is None: return False
-		try: return bool(self.lib.SA_IsRunning())
+		lib = self._ensure()
+		if lib is None: return False
+		try: return bool(lib.SA_IsRunning())
 		except Exception: return False
 
 	def speak(self, text, interrupt=False):
-		if self.lib is None: return
-		try: self.lib.SA_SayW(str(text))
+		lib = self._ensure()
+		if lib is None: return
+		try: lib.SA_SayW(str(text))
 		except Exception: pass
 
 	def braille(self, text):
-		if self.lib is None: return
-		try: self.lib.SA_BrlShowTextW(str(text))
+		lib = self._ensure()
+		if lib is None: return
+		try: lib.SA_BrlShowTextW(str(text))
 		except Exception: pass
 
 	def silence(self):
-		if self.lib is None: return
-		try: self.lib.SA_StopAudio()
+		lib = self._ensure()
+		if lib is None: return
+		try: lib.SA_StopAudio()
 		except Exception: pass
 
 
@@ -402,23 +434,33 @@ class DolphinProvider(Provider):
 	priority = 30
 
 	def __init__(self):
-		self.lib = load_native_lib("dolapi.dll")
+		self.lib = None
+		self._loaded = False
+
+	def _ensure(self):
+		if not self._loaded:
+			self._loaded = True
+			self.lib = load_native_lib("dolapi.dll")
+		return self.lib
 
 	def is_active(self):
-		if self.lib is None: return False
-		try: return self.lib.DolAccess_GetSystem() in (1, 4, 8)
+		lib = self._ensure()
+		if lib is None: return False
+		try: return lib.DolAccess_GetSystem() in (1, 4, 8)
 		except Exception: return False
 
 	def speak(self, text, interrupt=False):
-		if self.lib is None: return
+		lib = self._ensure()
+		if lib is None: return
 		if interrupt: self.silence()
 		s = str(text)
-		try: self.lib.DolAccess_Command(ctypes.c_wchar_p(s), (len(s) * 2) + 2, 1)
+		try: lib.DolAccess_Command(ctypes.c_wchar_p(s), (len(s) * 2) + 2, 1)
 		except Exception: pass
 
 	def silence(self):
-		if self.lib is None: return
-		try: self.lib.DolAccess_Action(141)
+		lib = self._ensure()
+		if lib is None: return
+		try: lib.DolAccess_Action(141)
 		except Exception: pass
 
 
@@ -427,22 +469,32 @@ class PCTalkerProvider(Provider):
 	priority = 35
 
 	def __init__(self):
-		self.lib = load_native_lib("PCTKUSR.dll", "PCTKUSR64.dll")
+		self.lib = None
+		self._loaded = False
+
+	def _ensure(self):
+		if not self._loaded:
+			self._loaded = True
+			self.lib = load_native_lib("PCTKUSR.dll", "PCTKUSR64.dll")
+		return self.lib
 
 	def is_active(self):
-		if self.lib is None: return False
-		try: return self.lib.PCTKStatus() != 0
+		lib = self._ensure()
+		if lib is None: return False
+		try: return lib.PCTKStatus() != 0
 		except Exception: return False
 
 	def speak(self, text, interrupt=False):
-		if self.lib is None: return
+		lib = self._ensure()
+		if lib is None: return
 		if interrupt: self.silence()
-		try: self.lib.PCTKPRead(str(text).encode("cp932", "replace"), 0, 1)
+		try: lib.PCTKPRead(str(text).encode("cp932", "replace"), 0, 1)
 		except Exception: pass
 
 	def silence(self):
-		if self.lib is None: return
-		try: self.lib.PCTKVReset()
+		lib = self._ensure()
+		if lib is None: return
+		try: lib.PCTKVReset()
 		except Exception: pass
 
 

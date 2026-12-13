@@ -615,6 +615,47 @@ def main():
             else:
                 writable_dir = payload_dir
 
+        # 0. Apply any staged OTA update in writable_dir/_pending_update and load OTA g2rt.dat if present
+        try:
+            _pending_dir = writable_dir / "_pending_update"
+            _ready_flag = _pending_dir / "ready.flag"
+            _apply_manifest = _pending_dir / "apply.manifest"
+            if _ready_flag.is_file() and _apply_manifest.is_file():
+                for _raw_ln in _apply_manifest.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    _ln = _raw_ln.strip()
+                    if _ln.startswith("MOVE ") and "\t" in _ln[5:]:
+                        _rsrc, _rdst = _ln[5:].split("\t", 1)
+                        _fsrc = _pending_dir / _rsrc
+                        _fdst = writable_dir / _rdst
+                        if _fsrc.is_file():
+                            _fdst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(_fsrc), str(_fdst))
+                    elif _ln.startswith("DELETE "):
+                        _tgt = writable_dir / _ln[7:]
+                        if _tgt.is_dir():
+                            shutil.rmtree(_tgt, ignore_errors=True)
+                        elif _tgt.is_file():
+                            try:
+                                _tgt.unlink()
+                            except OSError:
+                                pass
+                try:
+                    _ready_flag.unlink()
+                except OSError:
+                    pass
+                shutil.rmtree(_pending_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+        _ota_g2rt = writable_dir / "updates" / "g2rt.dat"
+        if _ota_g2rt.is_file():
+            try:
+                _ota_meta, _ota_vault = _read_g2rt_dat_in_ram(_ota_g2rt.read_bytes())
+                if _ota_meta and _ota_vault:
+                    meta, vault_bytes = _ota_meta, _ota_vault
+            except Exception:
+                pass
+
         entry = meta.get("entry", "main")
         version_hash = meta.get("version_hash", "0")
         error_mode = int(meta.get("error_mode", 1))

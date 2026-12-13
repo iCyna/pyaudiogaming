@@ -3,32 +3,62 @@
 # Multifunctional audio engine: playback, 3D/HRTF, FX, tempo/tone, recording, and streaming.
 # Supports Windows, Linux, macOS, Android, and iOS.
 
-import array, math, os, struct, threading, time, ctypes, importlib
-from .sound_modules import control, pybass as bass, pybassmix as bassmix, pybass_fx as bass_fx
+import array, math, os, struct, threading, time, ctypes, importlib, weakref
+from collections import deque
+from .sound_modules import control, pybass as bass
 from . import system, utils, buffer
-from .sound_fx import *
 
 class _OptionalAddon:
 	# Lazy loader for optional BASS addons
-	def __init__(self, name): self.name = name
-	def __getattr__(self, attr): return getattr(importlib.import_module(".sound_modules." + self.name, __package__), attr)
+	def __init__(self, name):
+		self.name = name
+		self._mod = None
+	def __getattr__(self, attr):
+		if self._mod is None:
+			self._mod = importlib.import_module(".sound_modules." + self.name, __package__)
+		return getattr(self._mod, attr)
 
+bassmix, bass_fx = _OptionalAddon("pybassmix"), _OptionalAddon("pybass_fx")
 pybassvst, pybassmidi, pybassenc = _OptionalAddon("pybassvst"), _OptionalAddon("pybassmidi"), _OptionalAddon("pybassenc")
 pybassloud, pytags, pybasswasapi = _OptionalAddon("pybassloud"), _OptionalAddon("pytags"), _OptionalAddon("pybasswasapi")
 _hrtf, _hrtf_sample_rate, _hrtf_frame_size, _oneshot_pool = None, None, 512, []
 _global_sound, _focused = False, True
+_sound_fx_mod = None
+
+
+def _get_sound_fx_mod():
+	global _sound_fx_mod
+	if _sound_fx_mod is None:
+		from . import sound_fx as _sfx
+		_sound_fx_mod = _sfx
+	return _sound_fx_mod
+
+
+def _get_fx_engine():
+	fx_engine = buffer.hfxbuffers.get("basic")
+	if fx_engine is None:
+		fx_engine = _get_sound_fx_mod().Basic()
+		buffer.hfxbuffers["basic"] = fx_engine
+	return fx_engine
+
+
+def _is_channel_mixed(obj, handle):
+	"""O(1) check whether a channel is attached to a BASSmix mixer without loading bassmix.dll unnecessarily."""
+	if not handle or getattr(obj, "parent_mixer", None) is None:
+		return False
+	return bool(bassmix.BASS_Mixer_ChannelGetMixer(handle))
 
 BASS_ATTRIB_FREQ = getattr(bass, 'BASS_ATTRIB_FREQ', 1)
 BASS_ATTRIB_VOL = getattr(bass, 'BASS_ATTRIB_VOL', 2)
 BASS_ATTRIB_PAN = getattr(bass, 'BASS_ATTRIB_PAN', 3)
-BASS_ATTRIB_TEMPO = getattr(bass_fx, 'BASS_ATTRIB_TEMPO', 0x10000)
-BASS_ATTRIB_TEMPO_PITCH = getattr(bass_fx, 'BASS_ATTRIB_TEMPO_PITCH', 0x10001)
-BASS_ATTRIB_TEMPO_FREQ = getattr(bass_fx, 'BASS_ATTRIB_TEMPO_FREQ', 0x10002)
+BASS_ATTRIB_TEMPO = 0x10000
+BASS_ATTRIB_TEMPO_PITCH = 0x10001
+BASS_ATTRIB_TEMPO_FREQ = 0x10002
 BASS_ACTIVE_STOPPED = getattr(bass, 'BASS_ACTIVE_STOPPED', 0)
 BASS_ACTIVE_PLAYING = getattr(bass, 'BASS_ACTIVE_PLAYING', 1)
 BASS_ACTIVE_STALLED = getattr(bass, 'BASS_ACTIVE_STALLED', 2)
 BASS_ACTIVE_PAUSED = getattr(bass, 'BASS_ACTIVE_PAUSED', 3)
-BASS_FX_BFX_PITCHSHIFT = getattr(bass_fx, 'BASS_FX_BFX_PITCHSHIFT', 0x10015)
+BASS_FX_BFX_PITCHSHIFT = 0x10015
 STREAMPROC_PUSH = bass.STREAMPROC_PUSH
 RECORDPROC_TYPE = getattr(bass, 'RECORDPROC', ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p))
 
@@ -40,6 +70,299 @@ ATTR_MAP = {
 
 _hrtf_lock = threading.Lock()
 _hrtf_prewarm_started = False
+
+# ==============================================================================
+# Hybrid 3-Tier Frame-Budgeted Audio Auto-Free Engine
+# - Tier 1: WeakValueDictionary registries + _active_keepalive + weakref.finalize
+# - Tier 2: Deferred free queue (O(1) append, main-thread drain -> zero BASS deadlock)
+# - Tier 3: Time-sliced incremental sweeper called from WindowBase.frameUpdate()
+# ==============================================================================
+_active_keepalive = set()
+_deferred_free_queue = deque()
+_auto_free_cfg = {
+	"enabled": True,
+	"sweep_interval_s": 0.30,
+	"preload_interval_s": 10.0,
+	"max_per_frame": 6,
+	"budget_ms": 0.8,
+	"sweep_batch": 16,
+	"idle_ttl_s": None,
+}
+_last_sweep_ts = 0.0
+_last_preload_clean_ts = 0.0
+_sweep_cursor = 0
+
+
+def configure_auto_free(enabled=None, sweep_interval_ms=None, preload_interval_s=None,
+                        max_per_frame=None, budget_ms=None, sweep_batch=None, idle_ttl_s="UNSET"):
+	"""Configure automatic frame-budgeted audio resource cleanup."""
+	if enabled is not None:
+		_auto_free_cfg["enabled"] = bool(enabled)
+	if sweep_interval_ms is not None:
+		_auto_free_cfg["sweep_interval_s"] = max(0.05, float(sweep_interval_ms) / 1000.0)
+	if preload_interval_s is not None:
+		_auto_free_cfg["preload_interval_s"] = max(1.0, float(preload_interval_s))
+	if max_per_frame is not None:
+		_auto_free_cfg["max_per_frame"] = max(1, int(max_per_frame))
+	if budget_ms is not None:
+		_auto_free_cfg["budget_ms"] = max(0.1, float(budget_ms))
+	if sweep_batch is not None:
+		_auto_free_cfg["sweep_batch"] = max(1, int(sweep_batch))
+	if idle_ttl_s != "UNSET":
+		_auto_free_cfg["idle_ttl_s"] = None if idle_ttl_s is None else max(1.0, float(idle_ttl_s))
+	return dict(_auto_free_cfg)
+
+
+def get_auto_free_stats():
+	"""Return lightweight telemetry for active audio objects and deferred cleanup queue."""
+	return {
+		"enabled": _auto_free_cfg["enabled"],
+		"active_keepalive": len(_active_keepalive),
+		"deferred_queue": len(_deferred_free_queue),
+		"oneshots": len(_oneshot_pool),
+		"sound_pool": len(buffer.hSound_poolbuffers),
+		"record_pool": len(buffer.hrecordthreadbuffers),
+		"midi_pool": len(buffer.hmidibuffers),
+	}
+
+
+def _mark_active(obj):
+	if obj is not None:
+		_active_keepalive.add(obj)
+		obj._idle_since = None
+
+
+def _mark_inactive(obj):
+	if obj is not None:
+		_active_keepalive.discard(obj)
+
+
+def _enqueue_deferred_free(item):
+	if item is not None:
+		_deferred_free_queue.append(item)
+
+
+def _reap_orphan_state(state_box):
+	"""Safely release raw BASS/MIDI/VST/Record handles on the main thread after GC."""
+	if not state_box:
+		return
+	st = dict(state_box)
+	state_box.clear()
+	try:
+		if not control.sound_initialized:
+			return
+		# Stop Android AudioRecord background loop if still running
+		android_rec = st.get("android_rec")
+		if android_rec is not None:
+			try:
+				android_rec.stop()
+				android_rec.release()
+			except Exception:
+				pass
+		enc = st.get("encoder")
+		if enc:
+			try: pybassenc.BASS_Encode_Stop(enc)
+			except Exception: pass
+		enc_h = st.get("encode_handle")
+		if enc_h:
+			try: pybassenc.BASS_Encode_Stop(enc_h)
+			except Exception: pass
+		loud_h = st.get("loudness_handle")
+		if loud_h:
+			try: pybassloud.BASS_Loudness_Stop(loud_h)
+			except Exception: pass
+		hrtf_dsp = st.get("hrtf_dsp")
+		handle = st.get("handle")
+		if hrtf_dsp and handle and _hrtf is not None:
+			try: _hrtf.BASS_HRTF_RemoveDSP(int(handle), int(hrtf_dsp))
+			except Exception: pass
+		vst_h = st.get("vst_handle")
+		target_ch = st.get("target_channel")
+		if vst_h and target_ch:
+			try: pybassvst.BASS_VST_ChannelRemoveDSP(target_ch, vst_h)
+			except Exception: pass
+		elif vst_h:
+			try: pybassvst.BASS_VST_ChannelFree(vst_h)
+			except Exception: pass
+		store_entry = st.get("store_entry")
+		if store_entry:
+			try: control.unregister_hstream(store_entry)
+			except Exception: pass
+		dedata = st.get("dedata")
+		sample_h = st.get("sample_handle")
+		if sample_h:
+			if handle:
+				try:
+					bass.BASS_ChannelStop(handle)
+					bass.BASS_StreamFree(handle)
+				except Exception: pass
+			if dedata and dedata != handle:
+				try:
+					bass.BASS_ChannelStop(dedata)
+					bass.BASS_StreamFree(dedata)
+				except Exception: pass
+			if not st.get("sample_cached"):
+				try: bass.BASS_SampleFree(sample_h)
+				except Exception: pass
+			else:
+				try: control.release_sample(sample_h)
+				except Exception: pass
+		else:
+			is_music = st.get("is_music", False)
+			hrtf_stream = st.get("hrtf_stream", False)
+			if handle and handle != vst_h:
+				try:
+					if hrtf_stream or not is_music:
+						bass.BASS_StreamFree(handle)
+					else:
+						if not bass.BASS_MusicFree(handle):
+							bass.BASS_StreamFree(handle)
+				except Exception: pass
+			if dedata and dedata != handle:
+				try:
+					if not is_music:
+						bass.BASS_StreamFree(dedata)
+					else:
+						if not bass.BASS_MusicFree(dedata):
+							bass.BASS_StreamFree(dedata)
+				except Exception: pass
+		for sf in st.get("fonts_storage") or ():
+			try: pybassmidi.BASS_MIDI_FontFree(sf)
+			except Exception: pass
+		preload_ref = st.get("preload_ref")
+		if preload_ref:
+			try: control.sound_preload_release(preload_ref)
+			except Exception: pass
+	except Exception:
+		pass
+
+
+def _make_orphan_reaper(state_box):
+	def _cb():
+		if state_box:
+			_deferred_free_queue.append(lambda sb=state_box: _reap_orphan_state(sb))
+	return _cb
+
+
+def pump_auto_free(force_sweep=False, max_items=None, budget_ms=None):
+	"""
+	Lightweight frame-budgeted audio resource sweeper called from WindowBase.frameUpdate().
+	- Fast path (every frame): drains deferred frees within budget_ms (default 0.8ms, max 6 items).
+	- Slow path (every 300ms): incrementally sweeps active keepalive & oneshot pools + cleans preloads every 10s.
+	Returns number of cleanup actions executed in this call.
+	"""
+	global _last_sweep_ts, _last_preload_clean_ts, _sweep_cursor
+	if not _auto_free_cfg["enabled"] and not force_sweep:
+		return 0
+
+	t_start = time.monotonic()
+	limit = _auto_free_cfg["max_per_frame"] if max_items is None else max(1, int(max_items))
+	budget_s = (_auto_free_cfg["budget_ms"] if budget_ms is None else max(0.1, float(budget_ms))) / 1000.0
+	cleaned = 0
+
+	# 1. Fast path: drain deferred free queue (from weakref.finalize & finished oneshots)
+	while _deferred_free_queue and cleaned < limit:
+		item = _deferred_free_queue.popleft()
+		try:
+			if callable(item):
+				item()
+			elif hasattr(item, "close"):
+				item.close()
+		except Exception:
+			pass
+		cleaned += 1
+		if (time.monotonic() - t_start) >= budget_s:
+			break
+
+	# 2. Slow path: time-sliced incremental sweep every sweep_interval_s
+	now = time.monotonic()
+	if force_sweep or (now - _last_sweep_ts) >= _auto_free_cfg["sweep_interval_s"]:
+		_last_sweep_ts = now
+
+		# 2a. Move finished oneshots into deferred queue so bursts never stall a frame
+		if _oneshot_pool:
+			for i in range(len(_oneshot_pool) - 1, -1, -1):
+				s = _oneshot_pool[i]
+				try:
+					if s.stopped:
+						_oneshot_pool.pop(i)
+						_active_keepalive.discard(s)
+						_deferred_free_queue.append(s)
+				except Exception:
+					_oneshot_pool.pop(i)
+					_active_keepalive.discard(s)
+
+		# 2b. Time-sliced cursor sweep of _active_keepalive (max sweep_batch per tick)
+		if _active_keepalive:
+			snap = list(_active_keepalive)
+			total = len(snap)
+			batch = total if force_sweep else min(_auto_free_cfg["sweep_batch"], total)
+			if _sweep_cursor >= total:
+				_sweep_cursor = 0
+			for _ in range(batch):
+				obj = snap[_sweep_cursor % total]
+				_sweep_cursor = (_sweep_cursor + 1) % total
+				if getattr(obj, "_protected_auto_free", False):
+					continue
+				try:
+					if isinstance(obj, record):
+						t_and = getattr(obj, "_android_thread", None)
+						if not getattr(obj, "_rec_running", False) and (t_and is None or not t_and.is_alive()) and obj.stopped:
+							_active_keepalive.discard(obj)
+					else:
+						if not getattr(obj, "paused", False) and obj.stopped:
+							_active_keepalive.discard(obj)
+							if getattr(obj, "_autofree", False):
+								_deferred_free_queue.append(obj)
+				except Exception:
+					_active_keepalive.discard(obj)
+
+		# 2c. Optional idle TTL eviction for caller-held stopped sounds (disabled by default)
+		idle_ttl = _auto_free_cfg["idle_ttl_s"]
+		if idle_ttl is not None:
+			for obj in list(buffer.hSound_poolbuffers.values()):
+				if getattr(obj, "_protected_auto_free", False) or obj in _active_keepalive:
+					continue
+				try:
+					if obj.handle and not getattr(obj, "paused", False) and obj.stopped:
+						if obj._idle_since is None:
+							obj._idle_since = now
+						elif (now - obj._idle_since) >= idle_ttl:
+							obj._idle_since = None
+							_deferred_free_queue.append(obj)
+					else:
+						obj._idle_since = None
+				except Exception:
+					pass
+
+		# 2d. Periodic preload cache trim (every 10s instead of waiting for 250 closes)
+		if force_sweep or (now - _last_preload_clean_ts) >= _auto_free_cfg["preload_interval_s"]:
+			_last_preload_clean_ts = now
+			try:
+				control.sound_preloads_clean(force=True)
+			except Exception:
+				pass
+
+		# Drain any newly queued items if we still have frame budget left
+		while _deferred_free_queue and cleaned < limit and (time.monotonic() - t_start) < budget_s:
+			item = _deferred_free_queue.popleft()
+			try:
+				if callable(item):
+					item()
+				elif hasattr(item, "close"):
+					item.close()
+			except Exception:
+				pass
+			cleaned += 1
+
+	return cleaned
+
+
+def _reset_auto_free_state():
+	"""Clear keepalive & deferred queues during shutdown_sound()."""
+	_active_keepalive.clear()
+	_deferred_free_queue.clear()
+	_oneshot_pool.clear()
 
 
 def is_hrtf_ready():
@@ -331,7 +654,7 @@ def output(period=10, bbuffer=500, ThreeD=False, sample_rate=44100, dev=-1, fram
 	if frame_size is not None:
 		set_hrtf_frame_size(frame_size)
 	out = OutputManager(device=dev, frequency=sample_rate, period=period, bbuffer=bbuffer, **kwargs)
-	buffer.hAudiobuffers["output"], buffer.hfxbuffers["basic"] = out, Basic()
+	buffer.hAudiobuffers["output"] = out
 	set_focus(_focused)
 	if ThreeD or hrtf:
 		# Defer HRTF prewarm until after startup window & module imports settle (avoids Windows DLL Loader Lock stall)
@@ -373,6 +696,38 @@ class SoundBase:
 		self.user_volume_offset, self.user_pan_offset, self.user_pitch_offset = 0.0, 0.0, 0.0
 		self._last_vol, self._last_pan, self._last_pitch, self._last_tempo, self._last_tone, self._last_hrtf_args = None, None, None, 100.0, 100.0, None
 		self._fade_state, self._slide3d_key, self._slide3d_start, self._slide3d_info, self._slide3d_listener = {}, None, 0.0, None, None
+		self._autofree = False
+		self._protected_auto_free = False
+		self._idle_since = None
+		self._auto_state = {}
+		self._auto_finalizer = weakref.finalize(self, _make_orphan_reaper(self._auto_state))
+
+	def _sync_auto_state(self):
+		"""Snapshot raw native handles into _auto_state (zero back-ref to self) for safe GC finalization."""
+		st = self._auto_state
+		st["handle"] = self.handle
+		st["dedata"] = self.dedata
+		st["store_entry"] = self.store_entry
+		st["hrtf_stream"] = self._hrtf_stream
+		st["hrtf_dsp"] = self._hrtf_dsp
+		st["is_music"] = self._is_music
+		st["encode_handle"] = self._encode_handle
+		st["loudness_handle"] = self._loudness_handle
+		st["sample_handle"] = getattr(self, "_sample_handle", None)
+		st["sample_cached"] = getattr(self, "_sample_cached", False)
+		st["preload_ref"] = getattr(self, "preload_ref", None)
+		st["encoder"] = getattr(self, "encoder", None)
+		st["android_rec"] = getattr(self, "_android_rec", None)
+		st["vst_handle"] = getattr(self, "vst_handle", None)
+		st["target_channel"] = getattr(self, "_target_channel", None)
+		fonts = getattr(self, "fonts_storage", None)
+		st["fonts_storage"] = list(fonts) if fonts else None
+
+	def _clear_auto_state(self):
+		"""Clear handle snapshot on explicit close() so GC finalizer never double-frees."""
+		self._auto_state.clear()
+		self._idle_since = None
+		_mark_inactive(self)
 
 	@property
 	def channel(self): return self.handle
@@ -532,7 +887,7 @@ class SoundBase:
 		if self.paused == p or (not self.playing and p): return
 		self.paused = bool(p)
 		if self.handle:
-			is_mixed = bool(bassmix.BASS_Mixer_ChannelGetMixer(self.handle))
+			is_mixed = bool(self.parent_mixer is not None and bassmix.BASS_Mixer_ChannelGetMixer(self.handle))
 			if self.paused:
 				if is_mixed: bassmix.BASS_Mixer_ChannelFlags(self.handle, control.BASS_MIXER_PAUSE, control.BASS_MIXER_PAUSE)
 				else: bass.BASS_ChannelPause(self.handle)
@@ -599,10 +954,7 @@ class SoundBase:
 	def setfx(self, fx_key, priority=0, **overrides):
 		"""Add or enable an audio effect preset (BASS_FX, DX8, Filter, or Steam Audio FX)."""
 		if not self.handle: return False
-		fx_engine = buffer.hfxbuffers.get("basic")
-		if fx_engine is None:
-			fx_engine = Basic()
-			buffer.hfxbuffers["basic"] = fx_engine
+		fx_engine = _get_fx_engine()
 		target = fx_engine.get_fx(fx_key)
 		if not target: return False
 
@@ -650,7 +1002,7 @@ class SoundBase:
 	def set_fx_param(self, fx_key=None, **params):
 		"""Update parameters of an active BASS_FX or Steam Audio FX without recreating the effect."""
 		if not self.handle or not params: return False
-		fx_engine = buffer.hfxbuffers.get("basic") or Basic()
+		fx_engine = _get_fx_engine()
 
 		# 1. If fx_key points to an active BASS_FX / DX8 handle, update its struct in-place
 		if fx_key and fx_key in self.active_fx_handles and not isinstance(self.active_fx_handles[fx_key], tuple):
@@ -695,7 +1047,7 @@ class SoundBase:
 
 	def get_param(self, param_name, fx_key=None):
 		"""Query a parameter value from Steam Audio HRTF or an active BASS_FX."""
-		fx_engine = buffer.hfxbuffers.get("basic") or Basic()
+		fx_engine = _get_fx_engine()
 		if fx_key and fx_key in self._fx_param_cache:
 			st = self._fx_param_cache[fx_key]
 			if hasattr(st, param_name):
@@ -1244,7 +1596,7 @@ class SoundBase:
 	@property
 	def playing(self):
 		if not self.handle: return False
-		if bassmix.BASS_Mixer_ChannelGetMixer(self.handle):
+		if _is_channel_mixed(self, self.handle):
 			return bass.BASS_ChannelIsActive(self.handle) == BASS_ACTIVE_PLAYING and not (bassmix.BASS_Mixer_ChannelFlags(self.handle, 0, 0) & control.BASS_MIXER_CHAN_PAUSE)
 		return bass.BASS_ChannelIsActive(self.handle) == BASS_ACTIVE_PLAYING
 
@@ -1255,7 +1607,7 @@ class SoundBase:
 	def stopped(self):
 		if not self.handle: return True
 		if bass.BASS_ChannelIsActive(self.handle) == BASS_ACTIVE_STOPPED: return True
-		if bassmix.BASS_Mixer_ChannelGetMixer(self.handle):
+		if _is_channel_mixed(self, self.handle):
 			return bool((bassmix.BASS_Mixer_ChannelFlags(self.handle, 0, 0) & control.BASS_MIXER_CHAN_PAUSE) and not self.paused)
 		return False
 	@property
@@ -1265,7 +1617,7 @@ class SoundBase:
 	def position(self):
 		if not self.handle: return 0
 		ch = self.dedata if self.dedata else self.handle
-		pos = bassmix.BASS_Mixer_ChannelGetPosition(ch, control.BASS_POS_BYTE) if bassmix.BASS_Mixer_ChannelGetMixer(ch) else bass.BASS_ChannelGetPosition(ch, control.BASS_POS_BYTE)
+		pos = bassmix.BASS_Mixer_ChannelGetPosition(ch, control.BASS_POS_BYTE) if _is_channel_mixed(self, ch) else bass.BASS_ChannelGetPosition(ch, control.BASS_POS_BYTE)
 		return 0 if pos in (-1, 0xFFFFFFFFFFFFFFFF) else int(bass.BASS_ChannelBytes2Seconds(ch, pos) * 1000)
 
 	@position.setter
@@ -1273,9 +1625,10 @@ class SoundBase:
 		if not self.handle: return
 		ch = self.dedata if self.dedata else self.handle
 		b_target = bass.BASS_ChannelSeconds2Bytes(ch, ctypes.c_double(float(ms_value) / 1000.0))
-		if bassmix.BASS_Mixer_ChannelGetMixer(ch): bassmix.BASS_Mixer_ChannelSetPosition(ch, b_target, control.BASS_POS_BYTE)
+		if _is_channel_mixed(self, ch): bassmix.BASS_Mixer_ChannelSetPosition(ch, b_target, control.BASS_POS_BYTE)
 		else: bass.BASS_ChannelSetPosition(ch, b_target, control.BASS_POS_BYTE)
 		if (self._hrtf_stream or self._hrtf_dsp) and _hrtf: _hrtf.BASS_HRTF_Reset(self._get_raw_channel_handle())
+		_mark_inactive(self)
 
 	def seek(self, ms_value): self.position = ms_value
 
@@ -1488,6 +1841,7 @@ class SoundBase:
 class vst(SoundBase):
 	def __init__(self):
 		super().__init__()
+		self._protected_auto_free = True
 		self.sound_token = utils.token(max=25)
 		buffer.hSound_poolbuffers[self.sound_token] = self
 		self.handle, self.vst_handle, self._target_channel, self.freq, self.chans = None, None, None, 44100, 2
@@ -1556,6 +1910,7 @@ class vst(SoundBase):
 				pybassvst.BASS_VST_ChannelFree(self.vst_handle); self.vst_handle = None
 			if self.handle: bass.BASS_StreamFree(self.handle); self.handle = None
 			if self.store_entry: control.unregister_hstream(self.store_entry); self.store_entry = None
+			self._clear_auto_state()
 			buffer.hSound_poolbuffers.pop(self.sound_token, None)
 		except Exception: pass
 
@@ -1564,6 +1919,7 @@ class mixer(SoundBase):
 	# Optional standalone Mixer wrapper for explicit sub-mixing when needed
 	def __init__(self, parent=None):
 		super().__init__()
+		self._protected_auto_free = True
 		self.sound_token = utils.token(max=25)
 		buffer.hSound_poolbuffers[self.sound_token] = self
 		self.sources, self.sub_mixers, self.parent_mixer = {}, set(), parent
@@ -1918,11 +2274,15 @@ class record(SoundBase):
 			self._rec_running = False
 			self._c_proc = None
 			raise RuntimeError(f"Cannot start recording: BASS error {bass.BASS_ErrorGetCode()}")
+		self._sync_auto_state()
+		_mark_active(self)
 		return True
 
 	def stream(self, filename, draw=False, mono=False, ThreeD=False, decode=False, autofree=False, use_dsp_hrtf=True, preload=True, frame_size=None, **kwargs):
 		if self.handle: self.close()
 		buffer.hSound_poolbuffers[self.sound_token] = self
+		self._autofree = bool(autofree)
+		self._protected_auto_free = bool(decode or draw)
 		if frame_size is not None: self._frame_size = max(64, min(2048, int(frame_size)))
 		if isinstance(filename, os.PathLike): filename = os.fspath(filename)
 		self.filename, self.mono, self._is_decode, self._is_live_push = filename, mono, bool(decode), bool(draw)
@@ -2018,6 +2378,7 @@ class record(SoundBase):
 		if self.handle: bass.BASS_ChannelStop(self.handle); self.handle = None
 		if self.dedata: bass.BASS_ChannelStop(self.dedata); self.dedata = None
 		self._c_proc = None
+		_mark_inactive(self)
 
 	def close(self):
 		try:
@@ -2029,6 +2390,7 @@ class record(SoundBase):
 			if self.handle: bass.BASS_StreamFree(self.handle); self.handle = None
 			if self.dedata: bass.BASS_StreamFree(self.dedata); self.dedata = None
 			self._c_proc, self._memory_ref, self._hrtf_stream = None, None, False
+			self._clear_auto_state()
 			buffer.hrecordthreadbuffers.pop(self.sound_token, None)
 			buffer.hSound_poolbuffers.pop(self.sound_token, None)
 		except Exception: pass
@@ -2039,15 +2401,22 @@ class musical(SoundBase):
 		super().__init__()
 		self.sound_token, self.fonts_storage = utils.token(max=25), []
 		buffer.hSound_poolbuffers[self.sound_token] = self
+		buffer.hmidibuffers[self.sound_token] = self
 
 	def load_font(self, font_path, flags=0, **kwargs):
 		c_path, u_fl = control.encode_path(system.match(system.embedded_data_path(), "..", font_path))
 		f_handle = pybassmidi.BASS_MIDI_FontInit(c_path, control.parse_flags(u_fl, flags=flags, **kwargs))
-		if f_handle: pybassmidi.BASS_MIDI_FontLoad(f_handle, -1, -1); self.fonts_storage.append(f_handle)
+		if f_handle:
+			pybassmidi.BASS_MIDI_FontLoad(f_handle, -1, -1)
+			self.fonts_storage.append(f_handle)
+			self._sync_auto_state()
 		return f_handle
 
 	def create_realtime(self, channels=16, flags=0, ThreeD=False, decode=False, use_dsp_hrtf=True, **kwargs):
 		if self.handle: self.close()
+		buffer.hSound_poolbuffers[self.sound_token] = self
+		buffer.hmidibuffers[self.sound_token] = self
+		self._protected_auto_free = True
 		self._is_decode = bool(decode)
 		source_decode = bool(decode) or (ThreeD and not use_dsp_hrtf)
 		self.handle = pybassmidi.BASS_MIDI_StreamCreate(int(channels), control.parse_flags(flags, ThreeD=ThreeD, decode=source_decode, **kwargs), int(self.freq))
@@ -2056,6 +2425,7 @@ class musical(SoundBase):
 			if ThreeD:
 				if use_dsp_hrtf: self.attach_hrtf_dsp()
 				else: self._attach_hrtf(decode=decode)
+			self._sync_auto_state()
 			return True
 		return False
 
@@ -2073,6 +2443,9 @@ class musical(SoundBase):
 
 	def stream(self, filename, mono=False, ThreeD=False, decode=False, use_dsp_hrtf=True, **kwargs):
 		if self.handle: self.close()
+		buffer.hSound_poolbuffers[self.sound_token] = self
+		buffer.hmidibuffers[self.sound_token] = self
+		self._protected_auto_free = bool(decode)
 		self._is_decode = bool(decode)
 		source_decode = bool(decode) or (ThreeD and not use_dsp_hrtf)
 		fl = control.parse_flags(0, mono=False if (ThreeD and use_dsp_hrtf) else mono, ThreeD=ThreeD, decode=source_decode, **kwargs)
@@ -2087,15 +2460,20 @@ class musical(SoundBase):
 			if ThreeD:
 				if use_dsp_hrtf: self.attach_hrtf_dsp()
 				else: self._attach_hrtf(decode=decode)
+			self._sync_auto_state()
 			return int(bass.BASS_ChannelBytes2Seconds(self.dedata or self.handle, bass.BASS_ChannelGetLength(self.dedata or self.handle, control.BASS_POS_BYTE)) * 1000)
 		return 0
 
 	def play(self):
-		if self.handle: bass.BASS_ChannelPlay(self.handle, False)
+		if self.handle:
+			self._sync_auto_state()
+			_mark_active(self)
+			bass.BASS_ChannelPlay(self.handle, False)
 
 	def stop(self):
 		if self.handle: bass.BASS_ChannelStop(self.handle); bass.BASS_ChannelSetPosition(self.handle, 0, control.BASS_POS_BYTE)
 		if self.dedata: bass.BASS_ChannelStop(self.dedata); bass.BASS_ChannelSetPosition(self.dedata, 0, control.BASS_POS_BYTE)
+		_mark_inactive(self)
 
 	def close(self):
 		try:
@@ -2106,6 +2484,8 @@ class musical(SoundBase):
 			if self.dedata: bass.BASS_StreamFree(self.dedata); self.dedata = None
 			for sf in self.fonts_storage: pybassmidi.BASS_MIDI_FontFree(sf)
 			self.fonts_storage.clear()
+			self._clear_auto_state()
+			buffer.hmidibuffers.pop(self.sound_token, None)
 			buffer.hSound_poolbuffers.pop(self.sound_token, None)
 		except Exception: pass
 
@@ -2121,6 +2501,8 @@ class sound(SoundBase):
 		# Zero-stutter direct streaming using URL (BASS_StreamCreateURL), zero-copy preload/mmap, BASS_ASYNCFILE, Push Stream, Tempo/Reverse, or HMUSIC fallback
 		if self.handle: self.close()
 		buffer.hSound_poolbuffers[self.sound_token] = self
+		self._autofree = bool(autofree)
+		self._protected_auto_free = bool(decode or draw)
 		if frame_size is not None:
 			self._frame_size = max(64, min(2048, int(frame_size)))
 		if isinstance(filename, os.PathLike): filename = os.fspath(filename)
@@ -2239,12 +2621,15 @@ class sound(SoundBase):
 				self._attach_to_master_mixer()
 		except Exception:
 			self.close(); raise
+		self._sync_auto_state()
 		return int(self.get_length())
 
 	def music(self, filename, mono=False, ThreeD=False, decode=False, autofree=False, use_dsp_hrtf=True, prescan=True, ramp=True, frame_size=None, **kwargs):
 		"""Load MOD/XM/IT/S3M/MO3 tracker music (HMUSIC) with full HRTF DSP & Decode Stream compatibility."""
 		if self.handle: self.close()
 		buffer.hSound_poolbuffers[self.sound_token] = self
+		self._autofree = bool(autofree)
+		self._protected_auto_free = bool(decode)
 		if frame_size is not None:
 			self._frame_size = max(64, min(2048, int(frame_size)))
 		if isinstance(filename, os.PathLike): filename = os.fspath(filename)
@@ -2283,12 +2668,15 @@ class sound(SoundBase):
 				self._attach_hrtf(decode=out_decode)
 		if use_master:
 			self._attach_to_master_mixer()
+		self._sync_auto_state()
 		return int(self.get_length())
 
 	def load(self, filename="", mono=False, ThreeD=False, decode=False, use_dsp_hrtf=True, frame_size=None, **kwargs):
 		# Load sample via control.get_cached_sample (using BASS_SAMCHAN_STREAM) with native HSAMPLE + HRTF + Master Mixer support
 		if self.handle: self.close()
 		buffer.hSound_poolbuffers[self.sound_token] = self
+		self._autofree = bool(kwargs.get("autofree", False))
+		self._protected_auto_free = bool(decode)
 		if frame_size is not None:
 			self._frame_size = max(64, min(2048, int(frame_size)))
 		if isinstance(filename, os.PathLike): filename = os.fspath(filename)
@@ -2324,12 +2712,13 @@ class sound(SoundBase):
 				self._attach_hrtf(decode=out_decode)
 		if use_master:
 			self._attach_to_master_mixer()
+		self._sync_auto_state()
 		return True
 
 	def play(self, reset_loop=True):
 		if not self.handle: return False
 		target = self.dedata if self.dedata else self.handle
-		in_mixer = bool(bassmix.BASS_Mixer_ChannelGetMixer(self.handle))
+		in_mixer = _is_channel_mixed(self, self.handle)
 		if reset_loop:
 			bass.BASS_ChannelFlags(target, 0, control.BASS_SAMPLE_LOOP)
 			if self.dedata: bass.BASS_ChannelFlags(self.handle, 0, control.BASS_SAMPLE_LOOP)
@@ -2342,6 +2731,8 @@ class sound(SoundBase):
 			if in_mixer:
 				bassmix.BASS_Mixer_ChannelSetPosition(self.handle, 0, control.BASS_POS_BYTE)
 		self.paused = False
+		self._sync_auto_state()
+		_mark_active(self)
 		if in_mixer:
 			bassmix.BASS_Mixer_ChannelFlags(self.handle, 0, control.BASS_MIXER_CHAN_PAUSE)
 			return True
@@ -2354,20 +2745,21 @@ class sound(SoundBase):
 		bass.BASS_ChannelFlags(target, control.BASS_SAMPLE_LOOP, control.BASS_SAMPLE_LOOP)
 		if self.dedata:
 			bass.BASS_ChannelFlags(self.handle, control.BASS_SAMPLE_LOOP, control.BASS_SAMPLE_LOOP)
-		elif bassmix.BASS_Mixer_ChannelGetMixer(self.handle):
+		elif _is_channel_mixed(self, self.handle):
 			bassmix.BASS_Mixer_ChannelFlags(self.handle, control.BASS_SAMPLE_LOOP, control.BASS_SAMPLE_LOOP)
 		return self.play(reset_loop=False)
 
 	def stop(self):
 		self.paused = False
 		if self.handle:
-			if bassmix.BASS_Mixer_ChannelGetMixer(self.handle):
+			if _is_channel_mixed(self, self.handle):
 				bassmix.BASS_Mixer_ChannelFlags(self.handle, control.BASS_MIXER_CHAN_PAUSE, control.BASS_MIXER_CHAN_PAUSE)
 				bassmix.BASS_Mixer_ChannelSetPosition(self.handle, 0, control.BASS_POS_BYTE)
 			else:
 				bass.BASS_ChannelStop(self.handle); bass.BASS_ChannelSetPosition(self.handle, 0, control.BASS_POS_BYTE)
 		if self.dedata: bass.BASS_ChannelStop(self.dedata); bass.BASS_ChannelSetPosition(self.dedata, 0, control.BASS_POS_BYTE)
 		if (self._hrtf_stream or self._hrtf_dsp) and _hrtf: _hrtf.BASS_HRTF_Reset(self._get_raw_channel_handle())
+		_mark_inactive(self)
 
 	def _free_channel_handle(self, ch):
 		if not ch: return
@@ -2412,6 +2804,7 @@ class sound(SoundBase):
 		self._last_vol, self._last_pan, self._last_pitch, self._last_tempo, self._last_tone, self._last_hrtf_args = None, None, None, 100.0, 100.0, None
 		self._fade_state.clear(); self._slide3d_key, self._slide3d_info, self._slide3d_listener = None, None, None
 		self.active_fx_handles.clear(); self.active_steam_fx.clear(); self._fx_param_cache.clear()
+		self._clear_auto_state()
 		buffer.hSound_poolbuffers.pop(self.sound_token, None)
 
 	def push(self, data):
@@ -2453,6 +2846,7 @@ def playsingle(filename, volume=100, pitch=100, pan=0, mono=False, ThreeD=False,
 	if len(_oneshot_pool) > 32: clean_oneshots()
 	s = sound()
 	s.load(filename, mono=mono, ThreeD=ThreeD, **kwargs)
+	s._autofree = True
 	s.volume, s.pitch, s.pan = volume, pitch, pan
 	s.play(); _oneshot_pool.append(s)
 	return s
@@ -2502,3 +2896,10 @@ class WasapiManager:
 
 	@staticmethod
 	def set_mute(mute=True, mode=0): return bool(control._IS_WIN and pybasswasapi.BASS_WASAPI_SetMute(int(mode), 1 if mute else 0))
+
+
+def __getattr__(name):
+	sfx = _get_sound_fx_mod()
+	if hasattr(sfx, name):
+		return getattr(sfx, name)
+	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

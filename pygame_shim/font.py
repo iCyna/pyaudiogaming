@@ -96,12 +96,9 @@ class Font:
         self._cache_order.append(ckey)
         if len(self._cache_order) > 128:
             old_k = self._cache_order.pop(0)
-            old_s = self._cache.pop(old_k, None)
-            if old_s is not None and getattr(old_s, "_bitmap", None) is not None:
-                try:
-                    old_s._bitmap.recycle()
-                except Exception:
-                    pass
+            # Do NOT call _bitmap.recycle() here: callers may still hold references
+            # to previously returned Surface objects and blit them later (would crash Android Canvas).
+            self._cache.pop(old_k, None)
         return surf
 
 

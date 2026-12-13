@@ -3,11 +3,25 @@
 # Core BASS lifecycle, codec plugin loader, preload/mmap cache, and stream manager.
 # Supports Windows, Linux, macOS, Android, and iOS.
 
-import os, sys, time, mmap, struct, ctypes, threading
+import os, sys, time, mmap, struct, ctypes, threading, importlib
 from .. import system, buffer as global_buffer
-from . import pybass as bass, pybassmix as bassmix, pybass_fx as bass_fx
+from . import pybass as bass
 
-# Fallback constants for BASS / BASSmix / BASS_FX
+class _LazySoundMod:
+	def __init__(self, mod_name):
+		self._mod_name = mod_name
+		self._mod = None
+	def _load(self):
+		if self._mod is None:
+			self._mod = importlib.import_module("." + self._mod_name, __package__)
+		return self._mod
+	def __getattr__(self, attr):
+		return getattr(self._load(), attr)
+
+bassmix = _LazySoundMod("pybassmix")
+bass_fx = _LazySoundMod("pybass_fx")
+
+# Fallback constants for BASS / BASSmix / BASS_FX (pure ints -> zero eager DLL loading)
 BASS_CONFIG_UPDATEPERIOD = getattr(bass, 'BASS_CONFIG_UPDATEPERIOD', 1)
 BASS_CONFIG_BUFFER = getattr(bass, 'BASS_CONFIG_BUFFER', 0)
 BASS_CONFIG_FLOATDSP = getattr(bass, 'BASS_CONFIG_FLOATDSP', 9)
@@ -15,7 +29,7 @@ BASS_CONFIG_UPDATETHREADS = getattr(bass, 'BASS_CONFIG_UPDATETHREADS', 24)
 BASS_CONFIG_ASYNCFILE_BUFFER = getattr(bass, 'BASS_CONFIG_ASYNCFILE_BUFFER', 45)
 BASS_CONFIG_DEV_DEFAULT = getattr(bass, 'BASS_CONFIG_DEV_DEFAULT', 36)
 BASS_CONFIG_DEV_PERIOD = getattr(bass, 'BASS_CONFIG_DEV_PERIOD', 53)
-BASS_CONFIG_MIXER_BUFFER = getattr(bassmix, 'BASS_CONFIG_MIXER_BUFFER', 0x10601)
+BASS_CONFIG_MIXER_BUFFER = 0x10601
 BASS_ATTRIB_BUFFER = getattr(bass, 'BASS_ATTRIB_BUFFER', 13)
 BASS_ATTRIB_GRANULE = getattr(bass, 'BASS_ATTRIB_GRANULE', 14)
 BASS_UNICODE = getattr(bass, 'BASS_UNICODE', 0x80000000)
@@ -29,9 +43,9 @@ BASS_STREAM_DECODE = getattr(bass, 'BASS_STREAM_DECODE', 0x200000)
 BASS_STREAM_AUTOFREE = getattr(bass, 'BASS_STREAM_AUTOFREE', 0x40000)
 BASS_STREAM_PRESCAN = getattr(bass, 'BASS_STREAM_PRESCAN', 0x20000)
 BASS_ASYNCFILE = getattr(bass, 'BASS_ASYNCFILE', 0x40000000)
-BASS_MIXER_NONSTOP = getattr(bassmix, 'BASS_MIXER_NONSTOP', 0x20000)
-BASS_MIXER_RESUME = getattr(bassmix, 'BASS_MIXER_RESUME', 0x1000)
-BASS_MIXER_CHAN_NORAMPIN = getattr(bassmix, 'BASS_MIXER_CHAN_NORAMPIN', 0x800000)
+BASS_MIXER_NONSTOP = 0x20000
+BASS_MIXER_RESUME = 0x1000
+BASS_MIXER_CHAN_NORAMPIN = 0x800000
 BASS_MIXER_CHAN_PAUSE, BASS_MIXER_PAUSE = 0x2000, 0x2000
 BASS_DATA_FLOAT = getattr(bass, 'BASS_DATA_FLOAT', 0x40000000)
 BASS_DATA_AVAILABLE = getattr(bass, 'BASS_DATA_AVAILABLE', 0)
@@ -52,7 +66,7 @@ FLAG_MAP = {
 	"float": BASS_SAMPLE_FLOAT, "decode": BASS_STREAM_DECODE, "autofree": BASS_STREAM_AUTOFREE,
 	"prescan": BASS_STREAM_PRESCAN, "asyncfile": BASS_ASYNCFILE, "unicode": BASS_UNICODE,
 	"nonstop": BASS_MIXER_NONSTOP, "resume": BASS_MIXER_RESUME, "norampin": BASS_MIXER_CHAN_NORAMPIN,
-	"pause": BASS_MIXER_CHAN_PAUSE, "fx_freSource": getattr(bass_fx, 'BASS_FX_FREESOURCE', 0x10000)
+	"pause": BASS_MIXER_CHAN_PAUSE, "fx_freSource": 0x10000
 }
 
 ERROR_MAP = {
@@ -507,7 +521,7 @@ def init_sound(dev=-1, freq=44100, period=10, bbuffer=500, flags=0, clsid=None):
 	if bass.BASS_Init(dev, freq, flags, None, clsid) or (bass.BASS_ErrorGetCode() == 14 and bass.BASS_SetDevice(dev if dev != -1 else bass.BASS_GetDevice())):
 		# Master Mixer da tat: am thanh phat truc tiep nhu ban goc
 		sound_initialized, master_output, master_limiter_dsp = True, None, 0
-		bass.BASS_GetVersion(); bass_fx.BASS_FX_GetVersion()
+		bass.BASS_GetVersion()
 		return True
 	err = bass.BASS_ErrorGetCode()
 	raise RuntimeError(f"BASS_Init failed for device {dev}: [{err} - {ERROR_MAP.get(err, 'UNKNOWN')}]")
@@ -517,7 +531,11 @@ def shutdown_sound():
 	if not sound_initialized: return True
 	for obj in list(global_buffer.hSound_poolbuffers.values()): obj.close()
 	for obj in list(global_buffer.hrecordthreadbuffers.values()): obj.close()
-	global_buffer.hSound_poolbuffers.clear(); global_buffer.hrecordthreadbuffers.clear()
+	for obj in list(global_buffer.hmidibuffers.values()): obj.close()
+	global_buffer.hSound_poolbuffers.clear(); global_buffer.hrecordthreadbuffers.clear(); global_buffer.hmidibuffers.clear()
+	sp = sys.modules.get('pyaudiogaming.sound_pool')
+	if sp is not None and hasattr(sp, '_reset_auto_free_state'):
+		sp._reset_auto_free_state()
 	while last_channel:
 		ch = last_channel.channel
 		unregister_hstream(last_channel)

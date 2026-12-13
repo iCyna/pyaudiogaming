@@ -7,7 +7,9 @@ from collections import deque
 import threading
 
 _LOCK = threading.Lock()
+_COND = threading.Condition(_LOCK)
 _QUEUE = deque()
+_NEXT_CUSTOM_TYPE = 32867
 
 
 class Event:
@@ -25,6 +27,11 @@ class Event:
     def dict(self):
         return dict(self.__dict__.get("_attrs", {}))
 
+    def __eq__(self, other):
+        if not isinstance(other, Event):
+            return NotImplemented
+        return self.type == other.type and self.dict == other.dict
+
     def __repr__(self):
         return f"<Event({self.type} {self.dict})>"
 
@@ -32,8 +39,9 @@ class Event:
 def post(ev):
     if ev is None:
         return False
-    with _LOCK:
+    with _COND:
         _QUEUE.append(ev)
+        _COND.notify_all()
     return True
 
 
@@ -81,6 +89,28 @@ def clear(eventtype=None):
         kept = deque(ev for ev in _QUEUE if ev.type not in types)
         _QUEUE.clear()
         _QUEUE.extend(kept)
+
+
+def wait(timeout=0):
+    ms = int(timeout or 0)
+    with _COND:
+        if not _QUEUE:
+            if ms > 0:
+                _COND.wait(timeout=ms / 1000.0)
+            else:
+                _COND.wait()
+        if _QUEUE:
+            return _QUEUE.popleft()
+    from . import locals as _L
+    return Event(_L.NOEVENT)
+
+
+def custom_type():
+    global _NEXT_CUSTOM_TYPE
+    with _LOCK:
+        t = _NEXT_CUSTOM_TYPE
+        _NEXT_CUSTOM_TYPE += 1
+        return t
 
 
 def pump():

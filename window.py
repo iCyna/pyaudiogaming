@@ -4,9 +4,10 @@
 # Supports Windows, Linux, macOS, Android, and iOS.
 
 import math
+import sys
 from collections import deque
 import pygame
-from . import buffer, system, key
+from . import buffer, system, key, kgrab
 from .timer import Timer
 
 _sound_pool_mod = None
@@ -86,6 +87,8 @@ class WindowBase:
         self._gesture_max_fingers = 0
         self._focused = True
         self._fullscreen = True
+        self._window_id = 0
+        self._fullkeyboard = False
         self.gesture_mode = "game"
         self.mods = 0
 
@@ -106,8 +109,35 @@ class WindowBase:
         self.screen = pygame.display.set_mode((max(1, int(x)), max(1, int(y))), pygame.NOFRAME)
         pygame.display.set_caption(f"{ttl} {vv}" if show_vv else ttl)
         buffer.name_window, buffer.version, buffer.author, buffer.frame = ttl, vv, author, self
+        self._window_id = kgrab.resolve_window_id(None)
+        if self._fullkeyboard and self._window_id:
+            kgrab.set_fullkeyboard(True, window=self._window_id)
         self._focus(bool(pygame.key.get_focused()))
         return True
+
+    def set_fullkeyboard(self, enabled=True):
+        """Enable or disable OS-level full keyboard grab for this window."""
+        self._fullkeyboard = bool(enabled)
+        wid = self._window_id or kgrab.resolve_window_id(None)
+        if wid:
+            self._window_id = wid
+            return kgrab.set_fullkeyboard(self._fullkeyboard, window=wid)
+        return self._fullkeyboard
+
+    def is_fullkeyboard(self, window=None):
+        """Return True if full keyboard grab is active for this (or the given) window."""
+        target = self._window_id if window is None else window
+        return kgrab.is_fullkeyboard(target if target else None)
+
+    def set_multi_fullkeyboard(self, windows=None, enabled=True):
+        """Enable or disable full keyboard grab independently across multiple windows."""
+        if windows is None or isinstance(windows, bool):
+            flag = bool(enabled) if windows is None else windows
+            return self.set_fullkeyboard(flag)
+        result = kgrab.set_multi_fullkeyboard(windows, enabled=enabled)
+        if self._window_id:
+            self._fullkeyboard = kgrab.is_fullkeyboard(self._window_id)
+        return result
 
     def set_fullscreen(self, enabled=True):
         """Toggle true edge-to-edge fullscreen and system edge-gesture exclusion (dynamic, non-hardcoded)."""
@@ -133,6 +163,7 @@ class WindowBase:
     def _focus(self, focused):
         changed = focused != self._focused
         self._focused = focused
+        kgrab.on_focus_change(focused, window=self._window_id or None)
         import sys as _sys
         sp = _sound_pool_mod or _sys.modules.get("pyaudiogaming.sound_pool")
         if sp is not None:
@@ -171,6 +202,7 @@ class WindowBase:
 
     def frameUpdate(self):
         self.clock.tick(self.fp)
+        kgrab.heartbeat()
         self.previousKeys = self.keys.copy()
         self._pressed.clear(); self._released.clear()
         self._clicks.clear(); self._ups.clear()
@@ -181,6 +213,9 @@ class WindowBase:
         self._long_press_events.clear()
         self.wheel, self._taps, self.pinch, self.turn = (0, 0), 0, 0.0, 0.0
         self.events = pygame.event.get()
+        grabbed_events = kgrab.drain_events()
+        if grabbed_events:
+            self.events.extend(grabbed_events)
         pending = deque(self.events)
         frame_released_slides = {}
 
@@ -371,11 +406,15 @@ class WindowBase:
         if self.keyPressed("ctrl") or (self.tap(fingers=2, count=1) == 1):
             self.speech.speech.silence()
         if self.keyPressed("alt+f4") and self.exit_callback: self.exit_callback()
+        sp = _sound_pool_mod or sys.modules.get("pyaudiogaming.sound_pool")
+        if sp is not None and hasattr(sp, "pump_auto_free"):
+            sp.pump_auto_free()
         if self.frame_callback: self.frame_callback()
 
     def clear_input(self):
         """Discard stale text/key/touch input while preserving quit and focus events."""
         pygame.event.clear([pygame.KEYDOWN, pygame.KEYUP, pygame.TEXTINPUT, pygame.TEXTEDITING, pygame.FINGERDOWN, pygame.FINGERMOTION, pygame.FINGERUP, pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP])
+        kgrab.drain_events()
         self.keys.clear()
         self.previousKeys.clear()
         self._pressed.clear(); self._released.clear(); self._repeat.clear()
@@ -643,3 +682,24 @@ class WindowBase:
 class WindowPC(WindowBase): pass
 class WindowMobile(WindowBase): pass
 class Window(WindowBase): pass
+
+
+def set_fullkeyboard(enabled=True, window=None):
+    """Module-level helper to toggle full keyboard grab for the active or specified window."""
+    if window is None and getattr(buffer, "frame", None) is not None and hasattr(buffer.frame, "set_fullkeyboard"):
+        return buffer.frame.set_fullkeyboard(enabled)
+    return kgrab.set_fullkeyboard(enabled, window=window)
+
+
+def is_fullkeyboard(window=None):
+    """Module-level helper to query full keyboard grab state for the active or specified window."""
+    if window is None and getattr(buffer, "frame", None) is not None and hasattr(buffer.frame, "is_fullkeyboard"):
+        return buffer.frame.is_fullkeyboard()
+    return kgrab.is_fullkeyboard(window=window)
+
+
+def set_multi_fullkeyboard(windows=None, enabled=True):
+    """Module-level helper to configure full keyboard grab across multiple windows."""
+    if getattr(buffer, "frame", None) is not None and hasattr(buffer.frame, "set_multi_fullkeyboard"):
+        return buffer.frame.set_multi_fullkeyboard(windows, enabled=enabled)
+    return kgrab.set_multi_fullkeyboard(windows, enabled=enabled)

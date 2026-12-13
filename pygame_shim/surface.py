@@ -35,9 +35,39 @@ def to_jfloat(val):
     return _jfloat(f) if _jfloat is not None else f
 
 
+_NAMED_COLORS = {
+    "black": (255, 0, 0, 0),
+    "white": (255, 255, 255, 255),
+    "red": (255, 255, 0, 0),
+    "green": (255, 0, 255, 0),
+    "blue": (255, 0, 0, 255),
+    "yellow": (255, 255, 255, 0),
+    "cyan": (255, 0, 255, 255),
+    "magenta": (255, 255, 0, 255),
+    "gray": (255, 128, 128, 128),
+    "grey": (255, 128, 128, 128),
+    "orange": (255, 255, 165, 0),
+    "purple": (255, 128, 0, 128),
+    "transparent": (0, 0, 0, 0),
+}
+
+
 def _parse_argb(color):
     if isinstance(color, int):
         return 255, (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF
+    if isinstance(color, str):
+        s = color.strip().lower()
+        if s in _NAMED_COLORS:
+            return _NAMED_COLORS[s]
+        hx = s[1:] if s.startswith("#") else (s[2:] if s.startswith("0x") else "")
+        if len(hx) == 3:
+            r, g, b = int(hx[0] * 2, 16), int(hx[1] * 2, 16), int(hx[2] * 2, 16)
+            return 255, r, g, b
+        if len(hx) == 6:
+            return 255, int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+        if len(hx) == 8:
+            return int(hx[6:8], 16), int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+        raise ValueError(f"Unsupported color string: {color!r}")
     r, g, b = int(color[0]) & 0xFF, int(color[1]) & 0xFF, int(color[2]) & 0xFF
     a = int(color[3]) & 0xFF if len(color) >= 4 else 255
     return a, r, g, b
@@ -95,10 +125,24 @@ class Surface:
             dx, dy = dest.x, dest.y
         else:
             dx, dy = int(dest[0]), int(dest[1])
-        if self._canvas is not None and source is not None and getattr(source, "_bitmap", None) is not None:
-            self._canvas.drawBitmap(source._bitmap, to_jfloat(dx), to_jfloat(dy), None)
         sw = source.get_width() if source is not None else 0
         sh = source.get_height() if source is not None else 0
+        area_rect = None
+        if area is not None:
+            area_rect = area if isinstance(area, Rect) else Rect(area)
+            sw, sh = max(0, area_rect.width), max(0, area_rect.height)
+        if self._canvas is not None and source is not None and getattr(source, "_bitmap", None) is not None:
+            if area_rect is not None and _RectF is not None:
+                try:
+                    from java import jclass as _jc
+                    _ARect = _jc("android.graphics.Rect")
+                    src_r = _ARect(area_rect.x, area_rect.y, area_rect.right, area_rect.bottom)
+                    dst_r = _RectF(to_jfloat(dx), to_jfloat(dy), to_jfloat(dx + sw), to_jfloat(dy + sh))
+                    self._canvas.drawBitmap(source._bitmap, src_r, dst_r, None)
+                except Exception:
+                    self._canvas.drawBitmap(source._bitmap, to_jfloat(dx), to_jfloat(dy), None)
+            else:
+                self._canvas.drawBitmap(source._bitmap, to_jfloat(dx), to_jfloat(dy), None)
         return Rect(dx, dy, sw, sh)
 
     def copy(self):

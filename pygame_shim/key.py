@@ -3,8 +3,10 @@
 # pygame.key state and modifier shim.
 # Supports Android and iOS.
 
+import threading
 from . import locals as _L
 
+_LOCK = threading.Lock()
 _FOCUSED = True
 _MODS = 0
 _PRESSED = set()
@@ -76,16 +78,37 @@ _NAME_TO_CODE = {
     "left gui": _L.K_LGUI,
     "right gui": _L.K_RGUI,
     "menu": _L.K_MENU,
+    "numlock": _L.K_NUMLOCK,
+    "num lock": _L.K_NUMLOCK,
+    "kp_divide": _L.K_KP_DIVIDE,
+    "[/]": _L.K_KP_DIVIDE,
+    "kp_multiply": _L.K_KP_MULTIPLY,
+    "[*]": _L.K_KP_MULTIPLY,
+    "kp_minus": _L.K_KP_MINUS,
+    "[-]": _L.K_KP_MINUS,
+    "kp_plus": _L.K_KP_PLUS,
+    "[+]": _L.K_KP_PLUS,
+    "kp_enter": _L.K_KP_ENTER,
+    "enter": _L.K_RETURN,
+    "kp_period": _L.K_KP_PERIOD,
+    "[.]": _L.K_KP_PERIOD,
+    "kp_equals": _L.K_KP_EQUALS,
+    "[=]": _L.K_KP_EQUALS,
 }
 
 for _c in "abcdefghijklmnopqrstuvwxyz":
     _NAME_TO_CODE[_c] = getattr(_L, f"K_{_c}")
 for _d in "0123456789":
     _NAME_TO_CODE[_d] = getattr(_L, f"K_{_d}")
+    _NAME_TO_CODE[f"[{_d}]"] = getattr(_L, f"K_KP{_d}")
+    _NAME_TO_CODE[f"kp{_d}"] = getattr(_L, f"K_KP{_d}")
 for _i in range(1, 16):
     _NAME_TO_CODE[f"f{_i}"] = getattr(_L, f"K_F{_i}")
 
-_CODE_TO_NAME = {v: k for k, v in _NAME_TO_CODE.items()}
+# Preserve the FIRST (canonical pygame) name for each keycode instead of letting aliases overwrite it
+_CODE_TO_NAME = {}
+for _k, _v in _NAME_TO_CODE.items():
+    _CODE_TO_NAME.setdefault(_v, _k)
 
 
 def _set_focused(val):
@@ -95,12 +118,13 @@ def _set_focused(val):
 
 def _set_key_state(code, is_down, mods=None):
     global _MODS
-    if is_down:
-        _PRESSED.add(code)
-    else:
-        _PRESSED.discard(code)
-    if mods is not None:
-        _MODS = int(mods)
+    with _LOCK:
+        if is_down:
+            _PRESSED.add(code)
+        else:
+            _PRESSED.discard(code)
+        if mods is not None:
+            _MODS = int(mods)
 
 
 def get_focused():
@@ -113,21 +137,28 @@ def get_mods():
 
 def set_mods(mods):
     global _MODS
-    _MODS = int(mods)
+    with _LOCK:
+        _MODS = int(mods)
 
 
 class _PressedState:
+    def __init__(self, snapshot):
+        self._snapshot = snapshot
+
     def __getitem__(self, code):
-        return code in _PRESSED
+        return code in self._snapshot
 
 
 def get_pressed():
-    return _PressedState()
+    with _LOCK:
+        return _PressedState(frozenset(_PRESSED))
 
 
 def key_code(name):
     if not isinstance(name, str):
         raise TypeError("key_code() argument must be str")
+    if name == " ":
+        return _L.K_SPACE
     key_name = name.lower().strip()
     if key_name in _NAME_TO_CODE:
         return _NAME_TO_CODE[key_name]

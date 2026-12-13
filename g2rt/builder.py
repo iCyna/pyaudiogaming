@@ -414,12 +414,24 @@ def build_data_zip(app_root, data_items, out_zip_path):
         print(f"[G2RT] Using cached assets ({cached_zip.stat().st_size // 1024} KB).")
         return cached_zip, data_hash
 
-    tmp_zip = cached_zip.with_suffix(".zip.part")
-    with zipfile.ZipFile(tmp_zip, "w", compresslevel=1) as zf:
-        for src_file, arcname in files_to_pack:
-            comp = zipfile.ZIP_STORED if src_file.suffix.lower() in UNCOMPRESSED_EXTS else zipfile.ZIP_DEFLATED
-            zf.write(src_file, arcname, compress_type=comp)
-    shutil.move(str(tmp_zip), str(cached_zip))
+    import threading
+    tmp_zip = cached_zip.with_name(f"{cached_zip.stem}.{os.getpid()}_{threading.get_ident()}.zip.part")
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compresslevel=1) as zf:
+            for src_file, arcname in files_to_pack:
+                comp = zipfile.ZIP_STORED if src_file.suffix.lower() in UNCOMPRESSED_EXTS else zipfile.ZIP_DEFLATED
+                zf.write(src_file, arcname, compress_type=comp)
+        try:
+            os.replace(str(tmp_zip), str(cached_zip))
+        except OSError:
+            if not cached_zip.is_file():
+                shutil.move(str(tmp_zip), str(cached_zip))
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
     return cached_zip, data_hash
 
 

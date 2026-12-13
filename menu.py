@@ -11,7 +11,9 @@ import re
 CONFIG = {"permissions": ["read", "move", "enter", "cancel", "hotkey"],
           "hotkey-text": "%s", "np-text": "%d of %d", "readNP": False,
           "sep-text": ", ", "disabled-text": "unavailable",
-          "cursor-sound": None, "enter-sound": None, "cancel-sound": None, "open-sound": None}
+          "page_step": 0, "typeahead": True, "typeahead_timeout": 700,
+          "cursor-sound": None, "enter-sound": None, "cancel-sound": None, "open-sound": None,
+          "edge-sound": None, "between-sound": None}
 
 
 class menu:
@@ -50,13 +52,15 @@ class menu:
 		self.enterSound = enterSound or self.config["enter-sound"]
 		self.cancelSound = cancelSound or self.config["cancel-sound"]
 		self.openSound = openSound or self.config["open-sound"]
-		self.edgeSound = None
-		self.betweenSound = None # Played when wrapping around (end to start / start to end)
+		self.edgeSound = self.config.get("edge-sound")
+		self.betweenSound = self.config.get("between-sound") # Played when wrapping around (end to start / start to end)
 		self.removeSound = None
 		self.modifySound = None
 		self.insertSound = None
 		self.previousCursorSound = None
 		self.nextCursorSound = None
+		self._ta_buf = ""
+		self._ta_timer = Timer()
 
 		if items:
 			if isinstance(items, str): self.append(items)
@@ -202,14 +206,26 @@ class menu:
 			elif self.wnd.tap(fingers=1, count=1) == 1 and self.allowed("read"):
 				self.wnd.say(self.getReadStr())
 
-		if self.wnd.keyPressed("home") and self.cursor != 0: 
-			self.jumpCursor(0, wrap=False)
-		if self.wnd.keyPressed("end") and self.cursor != len(self.items) - 1: 
-			self.jumpCursor(len(self.items) - 1, wrap=False)
-			
-		page_step = max(1, int(len(self.items) / 20))
-		if self.wnd.keyPressed("page_up"): self.moveTo(self.cursor - page_step)
-		if self.wnd.keyPressed("page_down"): self.moveTo(self.cursor + page_step)
+		if self.wnd.keyPressed("home"):
+			if self.cursor != 0:
+				self.jumpCursor(0, wrap=False)
+			else:
+				if self.edgeSound: playsingle(self.edgeSound)
+				if self.allowed("read"): self.wnd.say(self.getReadStr())
+		if self.wnd.keyPressed("end"):
+			last_i = len(self.items) - 1
+			if self.cursor != last_i:
+				self.jumpCursor(last_i, wrap=False)
+			else:
+				if self.edgeSound: playsingle(self.edgeSound)
+				if self.allowed("read"): self.wnd.say(self.getReadStr())
+
+		cfg_ps = int(self.config.get("page_step") or 0)
+		page_step = cfg_ps if cfg_ps > 0 else max(5, int(len(self.items) / 10))
+		if self.wnd.keyPressed("page_up"):
+			self.jumpCursor(max(0, self.cursor - page_step), wrap=False)
+		if self.wnd.keyPressed("page_down"):
+			self.jumpCursor(min(len(self.items) - 1, self.cursor + page_step), wrap=False)
 
 		if self.wnd.keyPressed("esc") and self.allowed("cancel"):
 			self.cancel()
@@ -219,8 +235,48 @@ class menu:
 			self.enter()
 			return self.cursor
 
+		# Multi-character type-ahead search (NVDA / Windows ListBox standard:
+		# repeating the same letter cycles matches; different letters within timeout refine prefix)
+		ta_handled = False
+		if self.config.get("typeahead", True) and self.allowed("move"):
+			import pygame as _pg
+			mods = getattr(self.wnd, "mods", 0)
+			if not (mods & (_pg.KMOD_CTRL | _pg.KMOD_ALT | _pg.KMOD_GUI)):
+				for ev in (getattr(self.wnd, "events", None) or ()):
+					if ev.type == _pg.TEXTINPUT and ev.text and ev.text.strip():
+						ch = ev.text.lower()
+						timeout = int(self.config.get("typeahead_timeout", 700))
+						if self._ta_timer.elapsed > timeout:
+							self._ta_buf = ""
+						if self._ta_buf and len(self._ta_buf) == 1 and self._ta_buf == ch:
+							# Repeated same char -> cycle to next item starting with ch
+							query = ch
+							start_off = 1
+						else:
+							self._ta_buf += ch
+							query = self._ta_buf
+							start_off = 0 if len(query) > 1 else 1
+						self._ta_timer.restart()
+						n = len(self.items)
+						for off in range(start_off, n + start_off):
+							idx = (self.cursor + off) % n
+							if self.items[idx][3].get("enabled", True) and self.items[idx][0].lower().startswith(query):
+								if idx != self.cursor or len(query) == 1:
+									self.jumpCursor(idx, wrap=False)
+								ta_handled = True
+								break
+						if not ta_handled and len(query) > 1:
+							self._ta_buf = ch
+							for off in range(1, n + 1):
+								idx = (self.cursor + off) % n
+								if self.items[idx][3].get("enabled", True) and self.items[idx][0].lower().startswith(ch):
+									self.jumpCursor(idx, wrap=False)
+									ta_handled = True
+									break
+						break
+
 		# Test declared chords once; aliases cannot consume unrelated keys.
-		if self.use_shortcut and self.allowed("hotkey"):
+		if not ta_handled and self.use_shortcut and self.allowed("hotkey"):
 			for shortcut in dict.fromkeys(item[1] for item in self.items if item[1]):
 				if self.wnd.keyPressed(shortcut) and key.match(getattr(self.wnd, "mods", key.chord(shortcut)[1]), key.chord(shortcut)[1]):
 					return self.processShortcut(key.chord(shortcut)[0], shortcut)

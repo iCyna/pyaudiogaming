@@ -20,11 +20,14 @@ except Exception:
     dynamic_proxy = None
 
 _LOCK = threading.Lock()
+_TOUCH_LOCK = threading.Lock()
 _ACTIVITY = None
 _VIEW = None
 _BRIDGE_PROXY = None  # Keep strong reference so JVM GC does not collect it
 _BOOTSTRAPPED = False
 _LAST_TOUCH = {}
+_LAST_PX = {}
+_LAST_FOCUSED = None
 
 # Android KeyEvent.KEYCODE_* -> pygame.K_*
 _ANDROID_KEYMAP = {
@@ -120,6 +123,8 @@ def _meta_to_kmod(meta_state):
         m |= _L.KMOD_LGUI
     if meta_state & 0x00100000:  # META_CAPS_LOCK_ON
         m |= _L.KMOD_CAPS
+    if meta_state & 0x00200000:  # META_NUM_LOCK_ON
+        m |= _L.KMOD_NUM
     return m
 
 
@@ -137,18 +142,11 @@ def get_activity():
         try:
             cls = jclass(cls_name)
             act = getattr(cls, "singletonThis", None)
-            if act is not None:
+            if act is not None and hasattr(act, "runOnUiThread"):
                 _ACTIVITY = act
                 return _ACTIVITY
         except Exception:
             pass
-    try:
-        Python = jclass("com.chaquo.python.Python")
-        platform = Python.getPlatform()
-        if hasattr(platform, "getApplication"):
-            _ACTIVITY = platform.getApplication()
-    except Exception:
-        pass
     return _ACTIVITY
 
 
@@ -205,11 +203,23 @@ def bootstrap_android():
             pid = int(pointerId)
             nx, ny = float(normX), float(normY)
             px, py = int(pxX), int(pxY)
-            prev = _LAST_TOUCH.get(pid, (nx, ny))
-            dx, dy = nx - prev[0], ny - prev[1]
+            with _TOUCH_LOCK:
+                prev = _LAST_TOUCH.get(pid, (nx, ny))
+                prev_px = _LAST_PX.get(pid, (px, py))
+                dx, dy = nx - prev[0], ny - prev[1]
+                rx, ry = px - prev_px[0], py - prev_px[1]
+
+                if action == 0:  # DOWN
+                    _LAST_TOUCH[pid] = (nx, ny)
+                    _LAST_PX[pid] = (px, py)
+                elif action == 1:  # MOVE
+                    _LAST_TOUCH[pid] = (nx, ny)
+                    _LAST_PX[pid] = (px, py)
+                else:  # UP / CANCEL
+                    _LAST_TOUCH.pop(pid, None)
+                    _LAST_PX.pop(pid, None)
 
             if action == 0:  # DOWN
-                _LAST_TOUCH[pid] = (nx, ny)
                 _event.post(_event.Event(_L.FINGERDOWN, {
                     "finger_id": pid, "x": nx, "y": ny, "dx": 0.0, "dy": 0.0, "touch_id": 0
                 }))
@@ -220,21 +230,19 @@ def bootstrap_android():
                         "pos": (px, py), "button": 1, "touch": True
                     }))
             elif action == 1:  # MOVE
-                _LAST_TOUCH[pid] = (nx, ny)
                 _event.post(_event.Event(_L.FINGERMOTION, {
                     "finger_id": pid, "x": nx, "y": ny, "dx": dx, "dy": dy, "touch_id": 0
                 }))
                 _mouse._update_pos((px, py))
                 _event.post(_event.Event(_L.MOUSEMOTION, {
-                    "pos": (px, py), "rel": (0, 0), "buttons": (1, 0, 0), "touch": True
+                    "pos": (px, py), "rel": (rx, ry), "buttons": _mouse.get_pressed(3), "touch": True
                 }))
             else:  # UP / CANCEL
-                _LAST_TOUCH.pop(pid, None)
                 _event.post(_event.Event(_L.FINGERUP, {
                     "finger_id": pid, "x": nx, "y": ny, "dx": dx, "dy": dy, "touch_id": 0
                 }))
                 _mouse._update_pos((px, py))
-                if int(pointerCount) <= 0:
+                if int(pointerCount) <= 0 and _mouse.get_pressed(3)[0]:
                     _mouse._update_button(1, False)
                     _event.post(_event.Event(_L.MOUSEBUTTONUP, {
                         "pos": (px, py), "button": 1, "touch": True
@@ -275,7 +283,11 @@ def bootstrap_android():
             }))
 
         def onFocusChanged(self, focused):
+            global _LAST_FOCUSED
             f = bool(focused)
+            if _LAST_FOCUSED is f:
+                return
+            _LAST_FOCUSED = f
             _key._set_focused(f)
             _event.post(_event.Event(_L.WINDOWFOCUSGAINED if f else _L.WINDOWFOCUSLOST))
             _event.post(_event.Event(_L.ACTIVEEVENT, {"gain": 1 if f else 0, "state": 2}))
