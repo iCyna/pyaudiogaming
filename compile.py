@@ -22,7 +22,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
-# Chặn đứng ngay lập tức nếu tiến trình con của Briefcase/Gradle vô tình gọi ngược vào file này
+# Abort immediately if a Briefcase/Gradle child process accidentally re-invokes this file
 if os.environ.get("PYAG_BUILDING_ANDROID") == "1" or os.environ.get("PYAG_BUILDING_BEEWARE") == "1":
 	if __name__ == "__main__":
 		sys.exit(0)
@@ -39,13 +39,13 @@ except ImportError:
 
 
 # ==============================================================================
-# PHẦN 1: ANDROID BEEWARE (BRIEFCASE) BUILDER (Tích hợp từ android_build.py)
+# PART 1: ANDROID BEEWARE (BRIEFCASE) BUILDER (Integrated from android_build.py)
 # ==============================================================================
 
 ROOT = Path(__file__).resolve().parent
 ABIS = {"arm64-v8a", "armeabi-v7a", "x86", "x86_64"}
 
-# Thư mục cache toàn cục nằm NGOÀI pyaudiogaming/include để tránh phình to thư mục dự án (6GB+)
+# Global cache directory lives OUTSIDE pyaudiogaming/include to avoid bloating the project folder (6GB+)
 _CACHE_BASE = Path(os.environ.get("PYAG_TOOLCHAIN_HOME") or (
 	Path(os.environ.get("LOCALAPPDATA", "")) / "PyAudioGaming"
 	if os.name == "nt" and os.environ.get("LOCALAPPDATA")
@@ -53,11 +53,11 @@ _CACHE_BASE = Path(os.environ.get("PYAG_TOOLCHAIN_HOME") or (
 ))
 GLOBAL_CACHE_HOME = _CACHE_BASE
 _LEGACY_PORTABLE_HOME = ROOT / "include" / "android" / "toolchain"
-# Tương thích ngược: nếu đã có sẵn toolchain cũ trong include/android/toolchain thì vẫn dùng lại;
-# máy mới (hoặc sau khi bạn di chuyển thư mục cũ sang %LOCALAPPDATA%\PyAudioGaming\toolchain) sẽ tự dùng GLOBAL_CACHE_HOME.
+# Backward compatibility: reuse existing toolchain in include/android/toolchain if present;
+# new setups (or after moving the old folder to %LOCALAPPDATA%\PyAudioGaming\toolchain) use GLOBAL_CACHE_HOME.
 PORTABLE_HOME = _LEGACY_PORTABLE_HOME if _LEGACY_PORTABLE_HOME.is_dir() else (GLOBAL_CACHE_HOME / "toolchain")
 
-# Danh sách các file trình biên dịch cần loại trừ tuyệt đối khi copy vào project Android
+# Compiler/packaging scripts strictly excluded when copying into the Android project
 EXCLUDE_BUILD_FILES = {
 	"compile.py", "compile_2.py", "builder.py", "android_build.py", "setup.py",
 	"buildapp.py", "buildtranslation.py", "@build.py"
@@ -135,7 +135,13 @@ def _replace_data_preserving_config(src, dst, preserve_patterns=None, ignore_fn=
 		dst_p.parent.mkdir(parents=True, exist_ok=True)
 		if dst_p.is_dir():
 			shutil.rmtree(dst_p)
-		elif dst_p.exists():
+		elif dst_p.is_file():
+			try:
+				s_st, d_st = src_p.stat(), dst_p.stat()
+				if s_st.st_size == d_st.st_size and int(s_st.st_mtime) == int(d_st.st_mtime):
+					return 0
+			except OSError:
+				pass
 			dst_p.unlink()
 		shutil.copy2(src_p, dst_p)
 		return 0
@@ -469,7 +475,7 @@ def _load_text(path):
 
 
 def _find_real_python():
-	"""Tìm trình thông dịch Python thật để tránh trường hợp sys.executable trỏ vào file đã đóng gói của compile.py."""
+	"""Locate the real Python interpreter to avoid sys.executable pointing to a frozen compile.py."""
 	exe = Path(sys.executable).resolve()
 	if exe.stem.lower().startswith("python"):
 		return str(exe)
@@ -541,7 +547,7 @@ def _ensure_briefcase(env=None):
 
 def _run_briefcase(args_list, cwd, env):
 	py_exe = _find_real_python()
-	# Chạy với cờ -I (Isolated Mode) để cô lập hoàn toàn khỏi thư mục hiện tại và tránh gọi nhầm compile.py
+	# Run with -I (Isolated Mode) to isolate from cwd and prevent re-invoking compile.py
 	cmd = [py_exe, "-I", "-m", "briefcase"] + list(args_list)
 	res = subprocess.run(cmd, cwd=cwd, env=env)
 	if res.returncode != 0:
@@ -552,7 +558,7 @@ def _run_briefcase(args_list, cwd, env):
 
 def _normalize_abis(arch=None):
 	raw = arch if isinstance(arch, list) else [arch or "arm64-v8a"]
-	# Lưu ý: nhiều người dùng để arch="x64" từ cấu hình Windows, trên đt Android cần ưu tiên arm64-v8a
+	# Note: users often keep arch="x64" from Windows configs; Android devices should default to arm64-v8a
 	aliases = {
 		"a64": "arm64-v8a",
 		"arm64": "arm64-v8a",
@@ -582,13 +588,14 @@ def _normalize_abis(arch=None):
 	return abis
 
 
-def _collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir, extra_lib_specs=(), ignore_missing_libs=False):
+def _collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir, extra_lib_specs=(), ignore_missing_libs=False, allowed_libs=None):
 	if staging_native_dir.exists():
 		shutil.rmtree(staging_native_dir)
 	staging_native_dir.mkdir(parents=True, exist_ok=True)
 	if package_lib_dir.exists():
 		shutil.rmtree(package_lib_dir)
 
+	allow_set = {str(x).lower() for x in allowed_libs} if allowed_libs is not None else None
 	for abi in abis:
 		src_dirs = [
 			ROOT / "lib" / abi,
@@ -599,14 +606,24 @@ def _collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir
 		target_jni.mkdir(parents=True, exist_ok=True)
 
 		copied_files = set()
+		skipped_cnt, saved_bytes = 0, 0
 		for sdir in src_dirs:
 			if not sdir.is_dir():
 				continue
 			for so_file in sdir.glob("*.so"):
 				fname = so_file.name
 				lib_fname = fname if fname.startswith("lib") else f"lib{fname}"
+				if allow_set is not None and lib_fname.lower() not in allow_set and fname.lower() not in allow_set:
+					skipped_cnt += 1
+					try:
+						saved_bytes += so_file.stat().st_size
+					except OSError:
+						pass
+					continue
 				shutil.copy2(so_file, target_jni / lib_fname)
 				copied_files.add(lib_fname)
+		if allow_set is not None:
+			print(f"[SmartLibs] Bundled {len(copied_files)}/{len(copied_files) + skipped_cnt} native libs for android/{abi} (skipped {skipped_cnt}, saved {saved_bytes / (1024 * 1024):.1f} MB).")
 
 		if extra_lib_specs:
 			extra_libs = _discover_extra_libs(extra_lib_specs, app_root, "android", abi, ignore_missing=ignore_missing_libs)
@@ -619,7 +636,10 @@ def _collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir
 			if extra_libs:
 				print(f"[BeeWare] Bundled {len(extra_libs)} extra .so via -L for {abi}: {', '.join(names_log)}")
 
-		for required in ("libbass.so", "libbassmix.so", "libbass_fx.so"):
+		req_check = ("libbass.so", "libbassmix.so", "libbass_fx.so")
+		if allow_set is not None:
+			req_check = tuple(r for r in req_check if r in allow_set) or ("libbass.so",)
+		for required in req_check:
 			if required not in copied_files:
 				raise ValueError(
 					f"Missing required Android library '{required}' for ABI '{abi}'. "
@@ -631,7 +651,7 @@ def _patch_android_manifest(manifest_path):
 	if not manifest_path.exists():
 		return
 	text = _load_text(manifest_path)
-	# Sửa các quyền bị thiếu tiền tố android.permission.
+	# Normalize permissions missing the android.permission. prefix
 	for short_perm in ("INTERNET", "ACCESS_NETWORK_STATE", "RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS", "WAKE_LOCK", "VIBRATE", "POST_NOTIFICATIONS", "USE_FULL_SCREEN_INTENT"):
 		bad_tag = f'<uses-permission android:name="{short_perm}"/>'
 		good_tag = f'<uses-permission android:name="android.permission.{short_perm}"/>'
@@ -888,7 +908,7 @@ def _find_android_ndk_bin():
 
 
 def _ensure_android_ndk(env=None):
-	"""Tìm Android NDK; nếu chưa cài thì tự động tải bản NDK LTS qua sdkmanager trong PORTABLE_HOME."""
+	"""Find Android NDK; if missing, auto-download the NDK LTS via sdkmanager into PORTABLE_HOME."""
 	ndk_bin = _find_android_ndk_bin()
 	if ndk_bin is not None:
 		return ndk_bin
@@ -924,7 +944,7 @@ def _ensure_android_ndk(env=None):
 
 
 def _get_chaquopy_python_sdk(abi):
-	"""Giải nén và cache sẵn Python headers + libpython*.so của Chaquopy từ gradle_cache cho ABI tương ứng."""
+	"""Extract and cache Python headers + libpython*.so from Chaquopy gradle_cache for the target ABI."""
 	target_root = PORTABLE_HOME / "gradle_cache" / "caches" / "modules-2" / "files-2.1" / "com.chaquo.python" / "target"
 	if not target_root.is_dir():
 		return None
@@ -955,7 +975,7 @@ def _get_chaquopy_python_sdk(abi):
 
 
 def _compile_cython_android_modules(app_src, abis, staging_native_dir, env=None, workers=None):
-	"""Biên dịch song song các module .py sang native .so bằng Cython + Android NDK kèm cache theo SHA-256."""
+	"""Compile .py modules in parallel to native .so using Cython + Android NDK with SHA-256 caching."""
 	ndk_bin = _ensure_android_ndk(env)
 	if ndk_bin is None:
 		return {}
@@ -1033,7 +1053,7 @@ def _compile_cython_android_modules(app_src, abis, staging_native_dir, env=None,
 		shutil.rmtree(build_tmp, ignore_errors=True)
 	build_tmp.mkdir(parents=True, exist_ok=True)
 
-	# Kiểm tra cache trước để bỏ qua hoàn toàn các file không đổi
+	# Check cache first to skip unchanged files completely
 	need_cython = []
 	cached_count = 0
 	for item in targets:
@@ -1074,7 +1094,7 @@ def _compile_cython_android_modules(app_src, abis, staging_native_dir, env=None,
 				if out_c is not None:
 					c_files[mod_name] = out_c
 
-	# Biên dịch song song .c -> .so bằng NDK clang (-O2 -fvisibility=hidden -s)
+	# Compile .c -> .so in parallel using NDK clang (-O2 -fvisibility=hidden -s)
 	compile_jobs = []
 	for item in targets:
 		py_path, mod_name, rel_posix, so_filename, src_hash = item
@@ -1648,7 +1668,13 @@ def prepare_android(project, name, data=(), arch=None, extra_reqs=(), workers=No
 
 	staging_native_dir = workspace / "native_libs"
 	package_lib_dir = package / "lib"
-	_collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir, extra_lib_specs=find_lib_specs, ignore_missing_libs=ignore_missing_libs)
+	android_allowed_libs = None
+	try:
+		from pyaudiogaming import smart_libs as _smart_libs
+		android_allowed_libs = _smart_libs.resolve_needed_libs(entry, data=data, target_os="android", arch=abis[0] if abis else None)
+	except Exception as _sl_err:
+		print(f"[BeeWare] SmartLibs fallback (bundling full lib/): {_sl_err}")
+	_collect_and_verify_libs(abis, app_root, staging_native_dir, package_lib_dir, extra_lib_specs=find_lib_specs, ignore_missing_libs=ignore_missing_libs, allowed_libs=android_allowed_libs)
 
 	native_mods = _compile_cython_android_modules(app_src, abis, staging_native_dir, workers=workers)
 	vault_mode, vault_key = _pack_android_sources(app_src, abis, staging_native_dir, native_mods=native_mods)
@@ -1957,7 +1983,7 @@ def build_android(project, name, data=(), arch=None, args=(), prepare_only=False
 		print("[BeeWare] Cleaning previous Android build cache...")
 		shutil.rmtree(workspace / "build" / slug / "android")
 
-	# Xóa các file APK cũ (đặc biệt là APK unsigned từ lần build trước) trong workspace/dist
+	# Remove old APK files (especially unsigned APKs from previous builds) in workspace/dist
 	if (workspace / "dist").exists():
 		shutil.rmtree(workspace / "dist")
 
@@ -2020,7 +2046,7 @@ def build_android(project, name, data=(), arch=None, args=(), prepare_only=False
 
 
 # ==============================================================================
-# PHẦN 1B: MULTI-PLATFORM BEEWARE (BRIEFCASE) BUILDER (iOS, macOS, Linux, Windows, Web)
+# PART 1B: MULTI-PLATFORM BEEWARE (BRIEFCASE) BUILDER (iOS, macOS, Linux, Windows, Web)
 # ==============================================================================
 
 _BEEWARE_TARGET_MAP = {
@@ -2046,8 +2072,8 @@ def _make_app_slug(name):
 	return slug
 
 
-def _prepare_beeware_native_libs(package_dir, target_os, arch=None):
-	"""Sao chép đúng thư viện native (BASS, Phonon, Screen Reader...) vào gói pyaudiogaming/lib theo target_os."""
+def _prepare_beeware_native_libs(package_dir, target_os, arch=None, allowed_libs=None):
+	"""Copy matching native libraries (BASS, Phonon, SDL2, Screen Reader...) into pyaudiogaming/lib for target_os (with SmartLibs filtering)."""
 	target_os = target_os.lower()
 	if target_os == "web":
 		return
@@ -2056,16 +2082,39 @@ def _prepare_beeware_native_libs(package_dir, target_os, arch=None):
 		return
 
 	ext, arch_dirs = get_target_lib_info(target_os, arch)
+	allow_set = {str(x).lower() for x in allowed_libs} if allowed_libs is not None else None
 	dst_lib = package_dir / "lib"
 	dst_lib.mkdir(parents=True, exist_ok=True)
 
+	copied_cnt, skipped_cnt, saved_bytes = 0, 0, 0
+
+	def _is_matching_ext(fname_low, allowed_exts):
+		if fname_low.endswith(allowed_exts):
+			return True
+		if ".so" in allowed_exts and ".so." in fname_low:
+			return True
+		return False
+
+	def _copy_if_ok(src_f, dst_f):
+		nonlocal copied_cnt, skipped_cnt, saved_bytes
+		if allow_set is not None and src_f.name.lower() not in allow_set:
+			skipped_cnt += 1
+			try:
+				saved_bytes += src_f.stat().st_size
+			except OSError:
+				pass
+			return
+		dst_f.parent.mkdir(parents=True, exist_ok=True)
+		shutil.copy2(src_f, dst_f)
+		copied_cnt += 1
+
 	# Copy top-level libs matching target extension (e.g., screen-reader DLLs on Windows)
 	for item in src_lib.iterdir():
-		if item.is_file() and item.name.lower().endswith(ext):
-			shutil.copy2(item, dst_lib / item.name)
+		if item.is_file() and _is_matching_ext(item.name.lower(), (ext,)):
+			_copy_if_ok(item, dst_lib / item.name)
 
-	# On iOS also allow static libs (.a) or frameworks if present
-	allowed_exts = (ext, ".a") if target_os == "ios" else (ext,)
+	# On iOS also allow static libs (.a) or .so if present
+	allowed_exts = (ext, ".so", ".a") if target_os == "ios" else (ext,)
 	extra_dirs = list(arch_dirs)
 	if target_os == "ios" and "iosimulator" not in extra_dirs:
 		extra_dirs.append("iosimulator")
@@ -2075,17 +2124,19 @@ def _prepare_beeware_native_libs(package_dir, target_os, arch=None):
 		if s_sub.is_dir():
 			d_sub = dst_lib / sub
 			d_sub.mkdir(parents=True, exist_ok=True)
-			for root_dir, _, files in os.walk(s_sub):
+			for root_dir, dir_names, files in os.walk(s_sub):
 				rel = os.path.relpath(root_dir, s_sub)
 				t_sub = d_sub / rel if rel != "." else d_sub
-				t_sub.mkdir(parents=True, exist_ok=True)
 				for fname in files:
-					if fname.lower().endswith(allowed_exts):
-						shutil.copy2(os.path.join(root_dir, fname), t_sub / fname)
+					low_fn = fname.lower()
+					if _is_matching_ext(low_fn, allowed_exts) or (target_os in ("macos", "darwin") and low_fn == "sdl2"):
+						_copy_if_ok(Path(root_dir) / fname, t_sub / fname)
+	if allow_set is not None:
+		print(f"[SmartLibs] Bundled {copied_cnt}/{copied_cnt + skipped_cnt} native libs for {target_os} (skipped {skipped_cnt}, saved {saved_bytes / (1024 * 1024):.1f} MB).")
 
 
 def prepare_beeware(project, name, target_os, data=(), arch=None, extra_reqs=(), error_mode=1, find_lib_specs=(), ignore_missing_libs=False):
-	"""Chuẩn bị workspace Briefcase hoàn chỉnh cho iOS, macOS, Linux, Windows hoặc Web."""
+	"""Prepare a complete Briefcase workspace for iOS, macOS, Linux, Windows, or Web."""
 	err_mode = _normalize_error_mode(error_mode)
 	target_os = target_os.lower().strip()
 	if target_os not in _BEEWARE_TARGET_MAP:
@@ -2111,17 +2162,24 @@ def prepare_beeware(project, name, target_os, data=(), arch=None, extra_reqs=(),
 			shutil.copy2(item, package / item.name)
 
 	ignore_bin = DESKTOP_BIN_PATTERNS if target_os in ("ios", "web") else ("*.pdb", "*.lib", "*.exp", "*.obj", "*.bat", "*.cmd")
-	for folder in ("sound_modules", "g2access", "include", "utils"):
+	for folder in ("sound_modules", "g2access", "pygame_shim"):
 		src_folder = ROOT / folder
 		if src_folder.is_dir():
 			ignore_fn = shutil.ignore_patterns(
-				"__pycache__", "*.pyc", "desktop.ini", "android", "beeware",
+				"__pycache__", "*.pyc", "desktop.ini", "android", "beeware", "java",
 				"compile*.py", "android_build.py", "builder.py",
 				*ignore_bin
 			)
 			shutil.copytree(src_folder, package / folder, dirs_exist_ok=True, ignore=ignore_fn)
 
-	_prepare_beeware_native_libs(package, target_os, arch)
+	bw_allowed_libs = None
+	if target_os != "web":
+		try:
+			from pyaudiogaming import smart_libs as _smart_libs
+			bw_allowed_libs = _smart_libs.resolve_needed_libs(entry, data=data, target_os=target_os, arch=arch)
+		except Exception as _sl_err:
+			print(f"[BeeWare:{target_os}] SmartLibs fallback (bundling full lib/): {_sl_err}")
+	_prepare_beeware_native_libs(package, target_os, arch, allowed_libs=bw_allowed_libs)
 	if find_lib_specs and target_os != "web":
 		extra_libs = _discover_extra_libs(find_lib_specs, entry.parent, target_os, arch, ignore_missing=ignore_missing_libs)
 		_copy_extra_libs_to_dir(extra_libs, package, target_os, arch, label=f"BeeWare:{target_os}")
@@ -2368,7 +2426,7 @@ requires = [
 
 
 def build_beeware(project, name, target_os, data=(), arch=None, args=(), prepare_only=False, rename_file=None, out_dir=None, error_mode=1):
-	"""Build ứng dụng qua BeeWare (Briefcase) cho iOS, macOS, Linux, Windows hoặc Web."""
+	"""Build application via BeeWare (Briefcase) for iOS, macOS, Linux, Windows, or Web."""
 	target_os = target_os.lower().strip()
 	if target_os == "android":
 		return build_android(project, name, data=data, arch=arch, args=args, prepare_only=prepare_only, rename_file=rename_file, out_dir=out_dir, error_mode=error_mode)
@@ -2391,7 +2449,7 @@ def build_beeware(project, name, target_os, data=(), arch=None, args=(), prepare
 	if prepare_only:
 		return True
 
-	# Kiểm tra điều kiện host OS bắt buộc của từng nền tảng
+	# Check required host OS constraints for each target platform
 	if target_os in ("ios", "macos") and host_os != "macos":
 		print("=" * 64)
 		print(f"[BeeWare:{bw_plat}] Workspace is ready at: {workspace}")
@@ -2483,7 +2541,7 @@ def build_beeware(project, name, target_os, data=(), arch=None, args=(), prepare
 
 
 # ==============================================================================
-# PHẦN 2: TRÌNH BIÊN DỊCH CHÍNH & CẤU HÌNH (compile.py)
+# PART 2: MAIN COMPILER & CONFIGURATION (compile.py)
 # ==============================================================================
 
 def parse_val(val):
@@ -2554,16 +2612,39 @@ def copy_platform_libs(src_root, dst_root, target_os, arch_override=None, allowe
 	allow_set = {str(x).lower() for x in allowed_libs} if allowed_libs is not None else None
 
 	# When SmartLibs is active, skip unused dev tools in utils/ (e.g. xgettext.exe)
+	# Never copy build-only artifacts (g2rt_toolkit.*, *.c, *.h) from include/ into game dist/
 	copy_folders = ("include",) if allow_set is not None else ("include", "utils")
+	_inc_ignore = shutil.ignore_patterns("android", "g2rt", "g2rt_toolkit*", "__pycache__", "*.pyc", "*.c", "*.h")
 	for folder in copy_folders:
 		src_dir = os.path.join(src_root, folder)
-		if os.path.exists(src_dir):
-			shutil.copytree(
-				src_dir,
-				os.path.join(dst_root, folder),
-				dirs_exist_ok=True,
-				ignore=shutil.ignore_patterns("android", "g2rt", "__pycache__", "*.pyc")
-			)
+		if not os.path.exists(src_dir):
+			continue
+		dst_folder = os.path.join(dst_root, folder)
+		if folder == "include":
+			# Clean stale g2rt_toolkit.* left by older builds, and skip creating empty include/ if nothing runtime-needed exists
+			if os.path.isdir(dst_folder):
+				for stale_tk in glob.glob(os.path.join(dst_folder, "g2rt_toolkit*")):
+					try:
+						if os.path.isdir(stale_tk):
+							shutil.rmtree(stale_tk, ignore_errors=True)
+						else:
+							os.remove(stale_tk)
+					except OSError:
+						pass
+			has_runtime_files = False
+			for _r, _ds, _fs in os.walk(src_dir):
+				_ds[:] = [d for d in _ds if d not in ("android", "g2rt", "__pycache__") and not d.startswith("g2rt_toolkit")]
+				if any(not f.endswith((".pyc", ".c", ".h")) and not f.startswith("g2rt_toolkit") for f in _fs):
+					has_runtime_files = True
+					break
+			if not has_runtime_files:
+				continue
+		shutil.copytree(
+			src_dir,
+			dst_folder,
+			dirs_exist_ok=True,
+			ignore=_inc_ignore,
+		)
 
 	src_lib = os.path.join(src_root, "lib")
 	dst_lib = os.path.join(dst_root, "lib")
@@ -2615,7 +2696,8 @@ def copy_platform_libs(src_root, dst_root, target_os, arch_override=None, allowe
 				target_sub = os.path.join(d_sub, rel) if rel != "." else d_sub
 				os.makedirs(target_sub, exist_ok=True)
 				for fname in files:
-					if fname.lower().endswith(ext):
+					low_fn = fname.lower()
+					if low_fn.endswith(ext) or (ext == ".so" and ".so." in low_fn) or (target_os in ("macos", "darwin") and low_fn == "sdl2"):
 						_copy_if_allowed(os.path.join(root_d, fname), os.path.join(target_sub, fname), fname)
 
 	if allow_set is not None:
@@ -3301,11 +3383,11 @@ def run_build_step(cmd_or_list, project_name):
 
 
 # ==============================================================================
-# PHẦN 1C: WINDOWS G2RT BUILDER (1 EXE + 1 g2rt.dll CYTHON + HIDDEN RUNTIME)
+# PART 1C: WINDOWS G2RT BUILDER (1 EXE + 1 g2rt.dll CYTHON + HIDDEN RUNTIME)
 # ==============================================================================
 
 def _fast_download_file(url, dest_path, workers=8):
-	"""Tải file đa luồng bằng HTTP Range (sử dụng worker.TaskPool) để tải phụ thuộc nhanh gấp 3-6x; tự fallback 1 luồng nếu server không hỗ trợ Range."""
+	"""Download file concurrently using HTTP Range requests (via worker.TaskPool) for 3-6x faster dependency fetching; falls back to single-stream if Range is unsupported."""
 	import urllib.request
 	dest_path = Path(dest_path)
 	dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3376,8 +3458,8 @@ def _fast_download_file(url, dest_path, workers=8):
 
 
 def _ensure_windows_gcc():
-	"""Tìm trình biên dịch GCC/Clang trên Windows (tận dụng MinGW/Nuitka cache); nếu chưa có tự tải WinLibs MinGW-w64 portable vào GLOBAL_CACHE_HOME (không cần VS Build Tools, không làm phình include/)."""
-	# 1. Kiểm tra cache portable trong GLOBAL_CACHE_HOME / PORTABLE_HOME
+	"""Find GCC/Clang on Windows (reusing MinGW/Nuitka cache); auto-downloads portable WinLibs MinGW-w64 into GLOBAL_CACHE_HOME if missing (no VS Build Tools needed, keeps include/ slim)."""
+	# 1. Check portable cache in GLOBAL_CACHE_HOME / PORTABLE_HOME
 	for portable_mingw in (GLOBAL_CACHE_HOME / "mingw64", PORTABLE_HOME / "mingw64"):
 		if portable_mingw.is_dir():
 			for cand in sorted(portable_mingw.rglob("gcc.exe"), reverse=True):
@@ -3385,7 +3467,7 @@ def _ensure_windows_gcc():
 					return str(cand)
 	portable_mingw = GLOBAL_CACHE_HOME / "mingw64"
 
-	# 2. Kiểm tra GCC/Clang có sẵn trên hệ thống
+	# 2. Check GCC/Clang already on system PATH
 	local_cc = find_local_gcc_or_clang(is_cpp=False)
 	if local_cc:
 		cleaned = local_cc.strip('"')
@@ -3393,7 +3475,7 @@ def _ensure_windows_gcc():
 		if os.path.isfile(resolved):
 			return resolved
 
-	# 3. Tận dụng MinGW-w64 có sẵn trong cache của Nuitka (nếu từng chạy Nuitka)
+	# 3. Reuse MinGW-w64 from Nuitka cache if previously installed
 	local_app = os.environ.get("LOCALAPPDATA", "")
 	if local_app:
 		nuitka_gcc_root = Path(local_app) / "Nuitka" / "Nuitka" / "Cache" / "downloads" / "gcc"
@@ -3448,13 +3530,98 @@ def _ensure_windows_gcc():
 	raise RuntimeError("Could not find or download MinGW-w64 GCC compiler for G2RT build.")
 
 
+_MSVC_ENV_CACHE = {}
+
+
+def _resolve_windows_msvc(arch=None):
+	"""Locate Visual Studio Build Tools (cl.exe, link.exe, rc.exe) and cache captured vcvars env."""
+	arch_key = str(arch or ("x64" if struct.calcsize("P") == 8 else "x86")).strip().lower()
+	if arch_key in ("amd64", "x86_64", "64"):
+		arch_key = "x64"
+	elif arch_key in ("win32", "i386", "i686", "32"):
+		arch_key = "x86"
+	if arch_key in _MSVC_ENV_CACHE:
+		return _MSVC_ENV_CACHE[arch_key]
+
+	vcvars = find_vs_vcvars(arch_key)
+	if not vcvars or not os.path.isfile(vcvars):
+		_MSVC_ENV_CACHE[arch_key] = None
+		return None
+
+	tmp_bat = Path(tempfile.gettempdir()) / f"_pyag_vcvars_{os.getpid()}_{arch_key}.bat"
+	try:
+		tmp_bat.write_text(f'@echo off\ncall "{vcvars}" >nul 2>&1\nset\n', encoding="utf-8")
+		r_env = subprocess.run(["cmd", "/c", str(tmp_bat)], capture_output=True, text=True)
+		if r_env.returncode != 0:
+			_MSVC_ENV_CACHE[arch_key] = None
+			return None
+		msvc_env = {}
+		for ln in r_env.stdout.splitlines():
+			if "=" in ln:
+				k, v = ln.split("=", 1)
+				msvc_env[k] = v
+		cl_exe = shutil.which("cl.exe", path=msvc_env.get("PATH", ""))
+		link_exe = shutil.which("link.exe", path=msvc_env.get("PATH", ""))
+		rc_exe = shutil.which("rc.exe", path=msvc_env.get("PATH", ""))
+		if not cl_exe or not link_exe:
+			_MSVC_ENV_CACHE[arch_key] = None
+			return None
+		info = {
+			"kind": "msvc",
+			"cc": cl_exe,
+			"link": link_exe,
+			"rc": rc_exe,
+			"env": msvc_env,
+			"bin_dir": str(Path(cl_exe).resolve().parent),
+		}
+		_MSVC_ENV_CACHE[arch_key] = info
+		return info
+	except Exception:
+		_MSVC_ENV_CACHE[arch_key] = None
+		return None
+	finally:
+		try:
+			if tmp_bat.exists():
+				tmp_bat.unlink()
+		except OSError:
+			pass
+
+
+def _ensure_windows_compiler(arch=None, preferred="auto"):
+	"""Select fastest available Windows C compiler: prefers MSVC (cl.exe, 6-20x faster than MinGW GCC on Cython)
+	when installed, with automatic fallback to portable MinGW-w64 GCC."""
+	pref = str(preferred or "auto").strip().lower()
+	if pref in ("auto", "msvc", "cl"):
+		msvc = _resolve_windows_msvc(arch)
+		if msvc is not None:
+			return msvc
+		if pref in ("msvc", "cl"):
+			raise RuntimeError("MSVC (Visual Studio Build Tools cl.exe) requested via --compiler=msvc but not found.")
+	gcc_exe = _ensure_windows_gcc()
+	gcc_dir = str(Path(gcc_exe).resolve().parent)
+	run_env = os.environ.copy()
+	run_env["PATH"] = gcc_dir + os.pathsep + run_env.get("PATH", "")
+	windres = Path(gcc_dir) / "windres.exe"
+	return {
+		"kind": "gcc",
+		"cc": gcc_exe,
+		"link": gcc_exe,
+		"rc": str(windres) if windres.is_file() else None,
+		"env": run_env,
+		"bin_dir": gcc_dir,
+	}
+
+
 def _parse_g2rt_win_flags(args):
 	"""Parse short & long flags for Windows G2RT (windowed / no-console by default; pass -c/--console to show CMD)."""
 	opts = {
 		"windowed": True,
 		"clean": False,
 		"no_cython": False,
-		"opt_level": "-O1",
+		"strict_cython": False,
+		"compiler": "auto",
+		"opt_profile": "fast",  # fast (/Od | -O0 -pipe), balanced (/Os /Ob1 | -Og -pipe), max (/O2 | -O2 -pipe)
+		"opt_level": None,      # explicit legacy override (-O0/-O1/-O2/-O3)
 		"icon": None,
 		"exclude": set(),
 		"include": set(),
@@ -3474,12 +3641,24 @@ def _parse_g2rt_win_flags(args):
 			opts["clean"] = True
 		elif low in ("--no-cy", "--no-cython", "--vault", "--vault-only"):
 			opts["no_cython"] = True
+		elif low in ("--strict-cython", "--strict-cy"):
+			opts["strict_cython"] = True
 		elif low in ("--no-smart-libs", "--all-libs", "--full-libs"):
 			opts["smart_libs"] = False
 		elif low in ("--smart-libs",):
 			opts["smart_libs"] = True
 		elif low in ("--low-priority",):
 			opts["low_priority"] = True
+		elif low in ("--compiler", "--cc") and i + 1 < len(items):
+			opts["compiler"] = str(items[i + 1]).strip().lower()
+			i += 1
+		elif low.startswith(("--compiler=", "--cc=")):
+			opts["compiler"] = raw.split("=", 1)[1].strip().lower()
+		elif low in ("--opt",) and i + 1 < len(items):
+			opts["opt_profile"] = str(items[i + 1]).strip().lower()
+			i += 1
+		elif low.startswith("--opt="):
+			opts["opt_profile"] = raw.split("=", 1)[1].strip().lower()
 		elif raw in ("-O0", "-O1", "-O2", "-O3"):
 			opts["opt_level"] = raw
 		elif low in ("-i", "--icon") and i + 1 < len(items):
@@ -3524,7 +3703,7 @@ def _compile_py_to_pyc_bytes(py_path, arc_name, optimize=2):
 def _compute_g2rt_runtime_fingerprint(py_dll, py_tag, site_dir, skip_site, force_inc_low, allowed_site=None):
 	"""Fast fingerprint of embedded Python runtime + site-packages + pyaudiogaming for G2RT cache."""
 	h = hashlib.sha256()
-	h.update(f"g2rt_rt_v3_smart_py{py_tag}_{struct.calcsize('P')}".encode("utf-8"))
+	h.update(f"g2rt_rt_v4_g2pz_shim_py{py_tag}_{struct.calcsize('P')}".encode("utf-8"))
 	try:
 		st = py_dll.stat()
 		h.update(f"|{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
@@ -3546,7 +3725,7 @@ def _compute_g2rt_runtime_fingerprint(py_dll, py_tag, site_dir, skip_site, force
 				h.update(f"|s:{tlow}:{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
 			except OSError:
 				pass
-	skip_pyag = {"__pycache__", "android", "toolchain", "projects", ".git", "lib", "docs", "include", "g2rt", "pygame_shim"}
+	skip_pyag = {"__pycache__", "android", "toolchain", "projects", ".git", "lib", "docs", "include", "g2rt", "utils"}
 	for root_dir, dir_names, file_names in os.walk(ROOT):
 		dir_names[:] = sorted(d for d in dir_names if d not in skip_pyag)
 		for fn in sorted(file_names):
@@ -3563,8 +3742,46 @@ def _compute_g2rt_runtime_fingerprint(py_dll, py_tag, site_dir, skip_site, force
 	return h.hexdigest()[:16]
 
 
+def _win_ntdll_compress(raw_bytes):
+	"""Compress bytes using Windows native ntdll!RtlCompressBuffer (XPRESS_HUFF=4 with LZNT1=2 fallback).
+	Returns (comp_fmt_u8, compressed_bytes) where comp_fmt_u8 == 0 means stored raw."""
+	if len(raw_bytes) < 512 or os.name != "nt":
+		return 0, raw_bytes
+	try:
+		import ctypes
+		ntdll = ctypes.windll.ntdll
+		for fmt in (0x0004, 0x0002):  # XPRESS_HUFF (Win8+), fallback LZNT1 (WinXP+)
+			ws_buf = ctypes.c_ulong(0)
+			ws_frag = ctypes.c_ulong(0)
+			if ntdll.RtlGetCompressionWorkSpaceSize(fmt, ctypes.byref(ws_buf), ctypes.byref(ws_frag)) != 0:
+				continue
+			work = ctypes.create_string_buffer(ws_buf.value)
+			out = ctypes.create_string_buffer(len(raw_bytes) + 65536)
+			final_sz = ctypes.c_ulong(0)
+			st = ntdll.RtlCompressBuffer(
+				fmt, raw_bytes, len(raw_bytes), out, len(out), 4096, ctypes.byref(final_sz), work
+			)
+			if st == 0 and 0 < final_sz.value < int(len(raw_bytes) * 0.92):
+				return fmt, out.raw[:final_sz.value]
+	except Exception:
+		pass
+	return 0, raw_bytes
+
+
+def _sha256_file_bytes(file_path):
+	h = hashlib.sha256()
+	with open(file_path, "rb") as f_in:
+		while True:
+			chunk = f_in.read(1024 * 1024)
+			if not chunk:
+				break
+			h.update(chunk)
+	return h.digest()
+
+
 def _build_g2rt_runtime_zip(out_zip_path, app_root, arch=None, extra_exclude=(), force_include=(), clean=False, entry_path=None, smart_libs=True):
-	"""Pack Python runtime + precompiled .pyc stdlib/site-packages/pyaudiogaming into cached G2PK archive."""
+	"""Pack Python runtime + precompiled .pyc stdlib/site-packages/pyaudiogaming (incl. pygame_shim)
+	into compressed cached G2PZ archive (zero duplicate DLLs, zero utils/ bloat)."""
 	import json
 	py_base = Path(sys.base_prefix).resolve()
 	py_env = Path(sys.prefix).resolve()
@@ -3623,6 +3840,9 @@ def _build_g2rt_runtime_zip(out_zip_path, app_root, arch=None, extra_exclude=(),
 	for kw, pkgs in optional_heavy.items():
 		if kw not in proj_text_low and kw not in force_inc_low and not any(p in force_inc_low for p in pkgs):
 			skip_site.update(pkgs)
+	# Skip upstream 21 MB pygame by default when pygame_shim is active (opt-in via -h pygame or PYAG_BACKEND=pygame)
+	if not (force_inc_low & {"pygame", "pygame_ce"}) and os.environ.get("PYAG_BACKEND", "shim").strip().lower() != "pygame":
+		skip_site.update({"pygame", "pygame.libs"})
 	for ex in (extra_exclude or ()):
 		ex_low = str(ex).strip().lower()
 		if ex_low:
@@ -3651,21 +3871,23 @@ def _build_g2rt_runtime_zip(out_zip_path, app_root, arch=None, extra_exclude=(),
 	rt_cache_dir = GLOBAL_CACHE_HOME / "g2rt_rt_cache"
 	rt_cache_dir.mkdir(parents=True, exist_ok=True)
 	rt_fp = _compute_g2rt_runtime_fingerprint(py_dll, py_tag, site_dir, skip_site, force_inc_low, allowed_site=allowed_site)
-	cached_g2pk = rt_cache_dir / f"rt_py{py_tag}_{rt_fp}.g2pk"
+	cached_g2pk = rt_cache_dir / f"rt_py{py_tag}_{rt_fp}.g2pz"
 	cached_meta = rt_cache_dir / f"rt_py{py_tag}_{rt_fp}.json"
 	if not clean and cached_g2pk.is_file() and cached_meta.is_file():
 		try:
 			meta_obj = json.loads(cached_meta.read_text(encoding="utf-8"))
 			rt_hash = str(meta_obj.get("rt_hash", ""))
-			if len(rt_hash) == 12:
-				print(f"[G2RT] Step 1/5: Reused cached embedded runtime ({rt_hash}, {cached_g2pk.stat().st_size / (1024 * 1024):.1f} MB).")
-				return py_dll, py_tag, rt_hash, cached_g2pk
+			pydll_sha = bytes.fromhex(meta_obj.get("pydll_sha", ""))
+			pyzip_sha = bytes.fromhex(meta_obj.get("pyzip_sha", ""))
+			if len(rt_hash) == 12 and len(pydll_sha) == 32 and len(pyzip_sha) == 32:
+				print(f"[G2RT] Step 1/5: Reused cached compressed runtime ({rt_hash}, {cached_g2pk.stat().st_size / (1024 * 1024):.1f} MB).")
+				return py_dll, py_tag, rt_hash, cached_g2pk, {"pydll_sha": pydll_sha, "pyzip_sha": pyzip_sha}
 		except Exception:
 			pass
 
 	stdlib_zip_tmp = out_zip_path.parent / f"python{py_tag}.zip"
 	smart_lbl = f", smart site-packages={len(allowed_site)}" if allowed_site is not None else ""
-	print(f"[G2RT] Step 1/5: Packing embedded runtime (Python {sys.version_info.major}.{sys.version_info.minor}, precompiled .pyc{smart_lbl})...")
+	print(f"[G2RT] Step 1/5: Packing compressed runtime (Python {sys.version_info.major}.{sys.version_info.minor}, precompiled .pyc{smart_lbl})...")
 
 	def _has_native_ext(folder_path):
 		for _r, _ds, _fs in os.walk(folder_path):
@@ -3716,14 +3938,14 @@ def _build_g2rt_runtime_zip(out_zip_path, app_root, arch=None, extra_exclude=(),
 				if top_has_dll:
 					dll_rel_dirs.append(tname)
 
-	# Pack pyaudiogaming pure-Python modules into pythonXY.zip (skipping docs/include/android/lib bloat)
-	skip_pyag_dirs = {"__pycache__", "android", "toolchain", "projects", ".git", "lib", "docs", "include", "g2rt", "pygame_shim"}
+	# Pack pyaudiogaming pure-Python modules (INCLUDING pygame_shim, EXCLUDING utils/docs/include/g2rt/lib/java)
+	skip_pyag_dirs = {"__pycache__", "android", "toolchain", "projects", ".git", "lib", "docs", "include", "g2rt", "utils", "java"}
 	for root_d, dirs, files in os.walk(ROOT):
 		rel_root = Path(root_d).relative_to(ROOT)
 		dirs[:] = [d for d in dirs if d not in skip_pyag_dirs]
 		for fn in files:
 			low = fn.lower()
-			if low.startswith("compile") or low in EXCLUDE_BUILD_FILES or low.endswith((".pyc", ".pyo", ".pdb", ".lib", ".chm")):
+			if low.startswith("compile") or low in EXCLUDE_BUILD_FILES or low.endswith((".pyc", ".pyo", ".pdb", ".lib", ".chm", ".java")):
 				continue
 			fp = Path(root_d) / fn
 			rel_posix = f"pyaudiogaming/{(rel_root / fn).as_posix()}" if rel_root != Path(".") else f"pyaudiogaming/{fn}"
@@ -3734,7 +3956,7 @@ def _build_g2rt_runtime_zip(out_zip_path, app_root, arch=None, extra_exclude=(),
 
 	# Compile .py -> .pyc (-OO) directly into pythonXY.zip for instant zero-parse startup
 	pyc_count = 0
-	with zipfile.ZipFile(stdlib_zip_tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zstd:
+	with zipfile.ZipFile(stdlib_zip_tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zstd:
 		seen_zip = set()
 		all_zip_inputs = []
 		for root_d, dirs, files in os.walk(stdlib_dir):
@@ -3761,58 +3983,74 @@ def _build_g2rt_runtime_zip(out_zip_path, app_root, arch=None, extra_exclude=(),
 					continue
 			zstd.write(fp, arc)
 
+	pydll_sha = _sha256_file_bytes(py_dll)
+	pyzip_sha = _sha256_file_bytes(stdlib_zip_tmp)
+
 	# Precomputed DLL directories manifest (avoids os.scandir over site-packages on every launch)
 	dll_dirs_manifest = out_zip_path.parent / "_g2rt_dll_dirs.txt"
 	dll_dirs_manifest.write_text("\n".join(sorted(set(dll_rel_dirs))), encoding="utf-8")
 
 	pack_items = []
+	root_dll_names = set()
 	for dll_name in (py_dll_name, "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll", "libffi-8.dll", "libcrypto-3.dll", "libssl-3.dll", "sqlite3.dll"):
 		for cand_dir in (py_base, py_env, py_base / "DLLs"):
 			cand = cand_dir / dll_name
 			if cand.is_file():
 				pack_items.append((dll_name, cand))
+				root_dll_names.add(dll_name.lower())
 				break
 	pack_items.append((f"python{py_tag}.zip", stdlib_zip_tmp))
 	pack_items.append(("_g2rt_dll_dirs.txt", dll_dirs_manifest))
 
+	# Deduplicate DLLs already placed at runtime root (saves ~7.3 MB: libcrypto-3, libssl-3, sqlite3, libffi-8)
 	dlls_dir = py_base / "DLLs"
 	if dlls_dir.is_dir():
 		for item in dlls_dir.iterdir():
 			if item.is_file() and item.suffix.lower() in (".pyd", ".dll"):
-				if item.name.lower().startswith(("_tkinter", "tcl", "tk")):
+				low_n = item.name.lower()
+				if low_n.startswith(("_tkinter", "tcl", "tk")) or low_n in root_dll_names:
 					continue
 				pack_items.append((f"DLLs/{item.name}", item))
 
 	pack_items.extend(loose_entries)
 
-	hdr_size = 8
-	meta_rows = []
+	# Compress loose runtime payloads with Windows native XPRESS_HUFF/LZNT1 (skip already-compressed .zip)
+	already_comp_exts = (".zip", ".png", ".jpg", ".jpeg", ".ogg", ".mp3", ".webp", ".gz", ".xz", ".7z")
+	prepared_rows = []
+	raw_total_bytes = 0
+	comp_total_bytes = 0
 	for rel_p, fp in pack_items:
 		pb = rel_p.replace("\\", "/").encode("utf-8")
-		sz = fp.stat().st_size
-		meta_rows.append((pb, fp, sz))
-		hdr_size += 2 + len(pb) + 16
+		raw_data = fp.read_bytes()
+		orig_sz = len(raw_data)
+		raw_total_bytes += orig_sz
+		if rel_p.lower().endswith(already_comp_exts):
+			fmt_u8, payload = 0, raw_data
+		else:
+			fmt_u8, payload = _win_ntdll_compress(raw_data)
+		comp_total_bytes += len(payload)
+		prepared_rows.append((pb, fmt_u8, payload, orig_sz))
+
+	# G2PZ header: "G2PZ"(4) + count(u32) + entries[ plen(u16) + path + off(u64) + csz(u64) + osz(u64) + fmt(u8) ]
+	hdr_size = 8
+	for pb, fmt_u8, payload, orig_sz in prepared_rows:
+		hdr_size += 2 + len(pb) + 25
 
 	data_cursor = hdr_size
-	hdr_buf = bytearray(b"G2PK" + struct.pack("<I", len(meta_rows)))
-	for pb, fp, sz in meta_rows:
+	hdr_buf = bytearray(b"G2PZ" + struct.pack("<I", len(prepared_rows)))
+	for pb, fmt_u8, payload, orig_sz in prepared_rows:
 		hdr_buf.extend(struct.pack("<H", len(pb)))
 		hdr_buf.extend(pb)
-		hdr_buf.extend(struct.pack("<QQ", data_cursor, sz))
-		data_cursor += sz
+		hdr_buf.extend(struct.pack("<QQQB", data_cursor, len(payload), orig_sz, fmt_u8))
+		data_cursor += len(payload)
 
 	hasher = hashlib.sha256()
 	with open(out_zip_path, "wb") as f_out:
 		f_out.write(hdr_buf)
 		hasher.update(hdr_buf)
-		for _pb, fp, _sz in meta_rows:
-			with open(fp, "rb") as f_in:
-				while True:
-					ch = f_in.read(1024 * 1024)
-					if not ch:
-						break
-					f_out.write(ch)
-					hasher.update(ch)
+		for pb, fmt_u8, payload, orig_sz in prepared_rows:
+			f_out.write(payload)
+			hasher.update(payload)
 
 	for tmp_p in (stdlib_zip_tmp, dll_dirs_manifest):
 		try:
@@ -3831,12 +4069,18 @@ def _build_g2rt_runtime_zip(out_zip_path, app_root, arch=None, extra_exclude=(),
 				except OSError:
 					pass
 		shutil.copy2(out_zip_path, cached_g2pk)
-		cached_meta.write_text(json.dumps({"rt_hash": rt_hash, "fp": rt_fp}), encoding="utf-8")
+		cached_meta.write_text(
+			json.dumps({"rt_hash": rt_hash, "fp": rt_fp, "pydll_sha": pydll_sha.hex(), "pyzip_sha": pyzip_sha.hex()}),
+			encoding="utf-8",
+		)
 	except Exception:
 		pass
 
-	print(f"[G2RT]   Packed {pyc_count} precompiled .pyc modules into python{py_tag}.zip + {len(meta_rows)} fast-extract files.")
-	return py_dll, py_tag, rt_hash, out_zip_path
+	print(
+		f"[G2RT]   Packed {pyc_count} .pyc modules + {len(prepared_rows)} files "
+		f"({raw_total_bytes / (1024 * 1024):.1f} MB -> {comp_total_bytes / (1024 * 1024):.1f} MB G2PZ)."
+	)
+	return py_dll, py_tag, rt_hash, out_zip_path, {"pydll_sha": pydll_sha, "pyzip_sha": pyzip_sha}
 
 
 def _get_or_create_g2rt_signing_key(slug):
@@ -3857,55 +4101,116 @@ def _get_or_create_g2rt_signing_key(slug):
 
 
 def _sign_g2rt_dll(dll_path, signing_key):
-	"""Append a 36-byte keyed SHA-256 trailer ('G2SG' + digest) to g2rt.dll."""
+	"""Append a 36-byte RFC 2104 HMAC-SHA256 trailer ('G2SG' + 32-byte digest) to g2rt.dll."""
+	import hmac
 	data = Path(dll_path).read_bytes()
-	h = hashlib.sha256()
-	h.update(signing_key)
-	h.update(data)
-	h.update(signing_key)
+	digest = hmac.new(signing_key, data, hashlib.sha256).digest()
 	with open(dll_path, "ab") as f_out:
-		f_out.write(b"G2SG" + h.digest())
+		f_out.write(b"G2SG" + digest)
 
 
-def _batch_cythonize_to_c(py_exe, to_compile_pairs, work_dir, run_env, creationflags=0):
-	"""Transpile multiple .py -> .c in a single Python process (avoids N subprocess startups)."""
+def _is_pure_data_py(src_bytes):
+	"""Detect large pure-data modules (e.g. h.py with embedded audio byte literals & zero functions/classes)
+	that are faster, smaller, and better protected inside the ChaCha20 compressed vault than Cython .rdata."""
+	if len(src_bytes) < 48 * 1024:
+		return False
+	try:
+		tree = ast.parse(src_bytes)
+	except Exception:
+		return False
+	for node in ast.walk(tree):
+		if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+			return False
+	return True
+
+
+def _parallel_cythonize_to_c(py_exe, to_compile_pairs, work_dir, run_env, max_workers=4, creationflags=0):
+	"""Transpile .py -> .c across parallel Python worker shards (LPT heaviest-first scheduling)
+	with docstrings & C-line traceback hints stripped. Returns (ok_set, error_map)."""
 	import json
-	manifest_in = work_dir / "_cy_batch_in.json"
-	manifest_out = work_dir / "_cy_batch_out.json"
-	manifest_in.write_text(json.dumps(to_compile_pairs), encoding="utf-8")
+	if not to_compile_pairs:
+		return set(), {}
+
+	# Sort largest source files first (LPT) so workers finish evenly
+	sorted_pairs = sorted(
+		to_compile_pairs,
+		key=lambda pair: os.path.getsize(pair[0]) if os.path.isfile(pair[0]) else 0,
+		reverse=True,
+	)
+	n_workers = max(1, min(int(max_workers or 1), len(sorted_pairs)))
+	shards = [[] for idx in range(n_workers)]
+	for idx, pair in enumerate(sorted_pairs):
+		shards[idx % n_workers].append(pair)
+
 	helper_code = (
-		"import json, sys\n"
+		"import io, json, sys, contextlib\n"
 		"from Cython.Compiler import Main, Options\n"
+		"Options.docstrings = False\n"
+		"Options.c_line_in_traceback = False\n"
 		"pairs = json.loads(open(sys.argv[1], 'r', encoding='utf-8').read())\n"
 		"ok = []\n"
+		"errs = {}\n"
 		"for py_p, c_p in pairs:\n"
+		"    buf = io.StringIO()\n"
 		"    try:\n"
-		"        opts = Main.CompilationOptions(\n"
-		"            language_level=3,\n"
-		"            output_file=c_p,\n"
-		"            compiler_directives={'language_level': 3, 'embedsignature': False, 'binding': False, 'linetrace': False},\n"
-		"        )\n"
-		"        res = Main.compile_single(py_p, opts, '')\n"
+		"        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):\n"
+		"            opts = Main.CompilationOptions(\n"
+		"                language_level=3,\n"
+		"                output_file=c_p,\n"
+		"                compiler_directives={'language_level': 3, 'embedsignature': False, 'binding': False, 'linetrace': False},\n"
+		"            )\n"
+		"            res = Main.compile_single(py_p, opts, '')\n"
 		"        if getattr(res, 'num_errors', 1) == 0:\n"
+		"            try:\n"
+		"                _ct = open(c_p, 'r', encoding='utf-8').read()\n"
+		"                _ct = _ct.replace('__Pyx_PyMODINIT_FUNC PyInit_', 'PyObject* PyInit_')\n"
+		"                open(c_p, 'w', encoding='utf-8').write(_ct)\n"
+		"            except Exception:\n"
+		"                pass\n"
 		"            ok.append(c_p)\n"
-		"    except Exception:\n"
-		"        pass\n"
-		"open(sys.argv[2], 'w', encoding='utf-8').write(json.dumps(ok))\n"
+		"        else:\n"
+		"            msg_lines = [ln.strip() for ln in buf.getvalue().splitlines() if ln.strip()]\n"
+		"            errs[c_p] = msg_lines[-1] if msg_lines else 'Cython compile error'\n"
+		"    except Exception as exc:\n"
+		"        errs[c_p] = str(exc)\n"
+		"open(sys.argv[2], 'w', encoding='utf-8').write(json.dumps({'ok': ok, 'errs': errs}))\n"
 	)
-	subprocess.run(
-		[py_exe, "-I", "-c", helper_code, str(manifest_in), str(manifest_out)],
-		stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, creationflags=creationflags
-	)
-	if manifest_out.is_file():
-		try:
-			return set(json.loads(manifest_out.read_text(encoding="utf-8")))
-		except Exception:
-			pass
-	return set()
+
+	def _run_shard(shard_idx, shard_pairs):
+		m_in = work_dir / f"_cy_batch_in_{shard_idx}.json"
+		m_out = work_dir / f"_cy_batch_out_{shard_idx}.json"
+		m_in.write_text(json.dumps(shard_pairs), encoding="utf-8")
+		subprocess.run(
+			[py_exe, "-I", "-c", helper_code, str(m_in), str(m_out)],
+			stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, creationflags=creationflags
+		)
+		if m_out.is_file():
+			try:
+				data = json.loads(m_out.read_text(encoding="utf-8"))
+				return data.get("ok", []), data.get("errs", {})
+			except Exception:
+				pass
+		return [], {}
+
+	ok_all = set()
+	err_all = {}
+	if n_workers == 1:
+		ok_list, errs = _run_shard(0, shards[0])
+		ok_all.update(ok_list)
+		err_all.update(errs)
+	else:
+		with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+			futs = [pool.submit(_run_shard, idx, shards[idx]) for idx in range(n_workers)]
+			for fut in concurrent.futures.as_completed(futs):
+				ok_list, errs = fut.result()
+				ok_all.update(ok_list)
+				err_all.update(errs)
+	return ok_all, err_all
 
 
 def build_g2rt_windows(project, name, data=(), arch=None, args=(), rename_file=None, out_dir=None, workers=None, error_mode=1, preserve_user_files=None):
-	"""Build Windows: 1 file <name>.exe (embedded runtime + built-in updater) + 1 file g2rt.dll (Cython + signed ChaCha20 bytecode vault)."""
+	"""Build Windows: 1 file <name>.exe (compressed G2PZ runtime + integrity check + built-in updater)
+	+ 1 file g2rt.dll (Cython + hidden exports + launcher HMAC handshake + bytecode boot + ChaCha20 vault)."""
 	import marshal
 	err_mode = _normalize_error_mode(error_mode)
 	safe_title = str(name).replace("\\", "\\\\").replace('"', '\\"').replace("'", "\\'")
@@ -3920,12 +4225,17 @@ def build_g2rt_windows(project, name, data=(), arch=None, args=(), rename_file=N
 	if not exe_base.lower().endswith(".exe"):
 		exe_base = f"{exe_base}.exe"
 
-	gcc_exe = _ensure_windows_gcc()
-	gcc_bin_dir = str(Path(gcc_exe).resolve().parent)
-	py_exe = _find_real_python()
-	run_env = os.environ.copy()
-	run_env["PATH"] = gcc_bin_dir + os.pathsep + run_env.get("PATH", "")
+	win_opts = _parse_g2rt_win_flags(args)
+	proc_flags = _LOW_PRIORITY_FLAGS if win_opts["low_priority"] else 0
 
+	cc_info = _ensure_windows_compiler(arch=arch, preferred=win_opts.get("compiler", "auto"))
+	cc_kind = cc_info["kind"]
+	cc_exe = cc_info["cc"]
+	link_exe = cc_info["link"]
+	rc_exe = cc_info["rc"]
+	run_env = cc_info["env"]
+
+	py_exe = _find_real_python()
 	cy_chk = subprocess.run(
 		[py_exe, "-I", "-c", "import Cython; print(Cython.__version__)"],
 		capture_output=True, text=True, env=run_env
@@ -3941,16 +4251,19 @@ def build_g2rt_windows(project, name, data=(), arch=None, args=(), rename_file=N
 
 	py_inc = sysconfig.get_path("include")
 	py_tag = f"{sys.version_info.major}{sys.version_info.minor}"
+	py_lib = Path(sys.base_prefix).resolve() / "libs" / f"python{py_tag}.lib"
+	if cc_kind == "msvc" and not py_lib.is_file():
+		# Fallback to GCC if Python libs/pythonXY.lib is missing on this Python install
+		cc_info = _ensure_windows_compiler(arch=arch, preferred="gcc")
+		cc_kind, cc_exe, link_exe, rc_exe, run_env = cc_info["kind"], cc_info["cc"], cc_info["link"], cc_info["rc"], cc_info["env"]
+
 	work_dir = GLOBAL_CACHE_HOME / "g2rt_build" / slug
 	if work_dir.exists():
 		shutil.rmtree(work_dir, ignore_errors=True)
 	work_dir.mkdir(parents=True, exist_ok=True)
 
-	win_opts = _parse_g2rt_win_flags(args)
-	proc_flags = _LOW_PRIORITY_FLAGS if win_opts["low_priority"] else 0
-
-	rt_zip_tmp = work_dir / "rt_payload.zip"
-	py_dll, py_tag, rt_hash, rt_zip = _build_g2rt_runtime_zip(
+	rt_zip_tmp = work_dir / "rt_payload.g2pz"
+	py_dll, py_tag, rt_hash, rt_zip, rt_hashes = _build_g2rt_runtime_zip(
 		rt_zip_tmp, app_root, arch=arch,
 		extra_exclude=win_opts["exclude"],
 		force_include=win_opts["include"],
@@ -4006,11 +4319,41 @@ def build_g2rt_windows(project, name, data=(), arch=None, args=(), rename_file=N
 	else:
 		max_workers = max(2, min(cpu_total, 8))
 
+	# Resolve compiler optimization flags & cache tag
+	opt_prof = win_opts.get("opt_profile", "fast")
+	opt_ovr = win_opts.get("opt_level")
+	if cc_kind == "msvc":
+		if opt_ovr == "-O0" or (opt_ovr is None and opt_prof == "fast"):
+			cc_opt_flags, opt_tag = ["/Od", "/GF", "/Gy"], "Od"
+		elif opt_ovr == "-O1" or (opt_ovr is None and opt_prof == "balanced"):
+			cc_opt_flags, opt_tag = ["/Os", "/Ob1", "/GF", "/Gy"], "OsOb1"
+		else:
+			cc_opt_flags, opt_tag = ["/O2", "/GF", "/Gy"], "O2"
+		obj_ext = "obj"
+	else:
+		if opt_ovr == "-O0" or (opt_ovr is None and opt_prof == "fast"):
+			cc_opt_flags, opt_tag = ["-O0", "-pipe"], "O0"
+		elif opt_ovr == "-O1" or (opt_ovr is None and opt_prof == "balanced"):
+			cc_opt_flags, opt_tag = ["-Og", "-pipe"], "Og"
+		else:
+			cc_opt_flags, opt_tag = ["-O2", "-pipe"], "O2"
+		obj_ext = "o"
+
 	cache_root = GLOBAL_CACHE_HOME / "cython_cache" / f"win_py{py_tag}"
 	if win_opts["clean"] and cache_root.is_dir():
 		print("[G2RT] Cleaning Cython object cache (--clean)...")
 		shutil.rmtree(cache_root, ignore_errors=True)
 	cache_root.mkdir(parents=True, exist_ok=True)
+
+	def _store_cached_obj(src_obj_path, dst_cache_obj, mod_name):
+		# Auto-evict stale cached objects for this module so cython_cache never bloats
+		for stale_obj in list(cache_root.glob(f"{mod_name}.*.o")) + list(cache_root.glob(f"{mod_name}.*.obj")):
+			if stale_obj != dst_cache_obj:
+				try:
+					stale_obj.unlink()
+				except OSError:
+					pass
+		shutil.copy2(src_obj_path, dst_cache_obj)
 
 	compiled_objs = {}
 	fallback_entries = list(subpkg_entries)
@@ -4020,62 +4363,128 @@ def build_g2rt_windows(project, name, data=(), arch=None, args=(), rename_file=N
 	for py_path, mod_name, rel_posix in py_targets:
 		src_bytes = py_path.read_bytes()
 		short_name = mod_name.rpartition(".")[2]
-		if win_opts["no_cython"] or mod_name == entry_mod or short_name in seen_short_names:
+		if win_opts["no_cython"] or mod_name == entry_mod or short_name in seen_short_names or _is_pure_data_py(src_bytes):
 			fallback_entries.append((mod_name, False, rel_posix, src_bytes))
 			continue
 		seen_short_names.add(short_name)
 		src_hash = hashlib.sha256(src_bytes).hexdigest()[:20]
-		cache_obj = cache_root / f"{mod_name}.{cy_ver}.{win_opts['opt_level']}.{src_hash}.o"
+		cache_obj = cache_root / f"{mod_name}.{cy_ver}.{cc_kind}3.{opt_tag}.{src_hash}.{obj_ext}"
 		if cache_obj.is_file():
 			compiled_objs[mod_name] = cache_obj
 		else:
 			to_compile.append((py_path, mod_name, rel_posix, src_bytes, cache_obj))
 
 	print(
-		f"[G2RT] Step 2/5: Compiling Python modules with Cython ({len(compiled_objs)} cached, "
-		f"{len(to_compile)} to compile across {max_workers} threads)..."
+		f"[G2RT] Step 2/5: Compiling Python modules with Cython + {cc_kind.upper()} ({opt_tag}) "
+		f"({len(compiled_objs)} cached, {len(to_compile)} to compile across {max_workers} threads)..."
 	)
 
 	is_win64 = (struct.calcsize("P") == 8)
 	win64_flag = ["-DMS_WIN64"] if is_win64 else []
+	win64_msvc_flag = ["/DMS_WIN64"] if is_win64 else []
 
 	if to_compile:
-		# Batch transpile .py -> .c in a single Python process, then GCC -c in parallel!
+		# Parallel LPT Cython .py -> .c across worker shards
 		batch_pairs = [(str(it[0]), str(work_dir / f"{it[1]}.c")) for it in to_compile]
-		cy_ok_set = _batch_cythonize_to_c(py_exe, batch_pairs, work_dir, run_env, creationflags=proc_flags)
-
-		def _cc_one_obj(item):
+		cy_ok_set, cy_err_map = _parallel_cythonize_to_c(
+			py_exe, batch_pairs, work_dir, run_env, max_workers=max_workers, creationflags=proc_flags
+		)
+		cy_ready_items = []
+		for item in to_compile:
 			py_path, mod_name, rel_posix, src_bytes, cache_obj = item
 			c_out = work_dir / f"{mod_name}.c"
-			o_out = work_dir / f"{mod_name}.o"
-			if str(c_out) not in cy_ok_set or not c_out.is_file():
-				return item, None
-			cc_cmd = [
-				gcc_exe, "-c", win_opts["opt_level"], *win64_flag, "-DCYTHON_PEP489_MULTI_PHASE_INIT=0",
-				f"-I{py_inc}", str(c_out), "-o", str(o_out)
-			]
-			r2 = subprocess.run(cc_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, creationflags=proc_flags)
-			if r2.returncode != 0 or not o_out.is_file():
-				return item, None
-			shutil.copy2(o_out, cache_obj)
-			return item, cache_obj
+			if str(c_out) in cy_ok_set and c_out.is_file():
+				cy_ready_items.append(item)
+			else:
+				reason = cy_err_map.get(str(c_out), "Cython transpilation failed")
+				print(f"[G2RT]   Warning: Cython skipped '{mod_name}' -> encrypted vault ({reason})")
+				if win_opts.get("strict_cython"):
+					raise RuntimeError(f"Strict Cython mode failed on '{mod_name}': {reason}")
+				fallback_entries.append((mod_name, False, rel_posix, src_bytes))
 
-		done_cnt = 0
-		total_cnt = len(to_compile)
-		with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-			futures = [pool.submit(_cc_one_obj, it) for it in to_compile]
-			for fut in concurrent.futures.as_completed(futures):
-				item, obj_path = fut.result()
-				py_path, mod_name, rel_posix, src_bytes, _co = item
-				done_cnt += 1
-				if obj_path is not None:
-					compiled_objs[mod_name] = obj_path
-					status = "OK"
-				else:
-					fallback_entries.append((mod_name, False, rel_posix, src_bytes))
-					status = "vault"
-				if done_cnt == total_cnt or done_cnt % 5 == 0 or total_cnt <= 10:
-					print(f"[G2RT]   Progress: {done_cnt}/{total_cnt} modules compiled (latest: {mod_name} -> {status})")
+		if cy_ready_items:
+			if cc_kind == "msvc":
+				# Single batched MSVC cl.exe /MP invocation compiles all dirty .c files in parallel!
+				obj_dir = work_dir / "_objs"
+				obj_dir.mkdir(parents=True, exist_ok=True)
+				c_paths = [str(work_dir / f"{it[1]}.c") for it in cy_ready_items]
+				mp_flag = f"/MP{max_workers}" if len(c_paths) > 1 else "/MP1"
+				batch_cmd = [
+					cc_exe, "/nologo", "/c", "/MD", "/W0", *cc_opt_flags, mp_flag,
+					*win64_msvc_flag, "/DCYTHON_PEP489_MULTI_PHASE_INIT=0", "/DPy_EXPORTED_SYMBOL=",
+					f"/I{py_inc}", f"/Fo:{obj_dir}\\", *c_paths
+				]
+				r_bat = subprocess.run(batch_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, creationflags=proc_flags)
+				need_retry = []
+				for item in cy_ready_items:
+					py_path, mod_name, rel_posix, src_bytes, cache_obj = item
+					o_out = obj_dir / f"{mod_name}.obj"
+					if r_bat.returncode == 0 and o_out.is_file():
+						_store_cached_obj(o_out, cache_obj, mod_name)
+						compiled_objs[mod_name] = cache_obj
+					else:
+						need_retry.append(item)
+				# If batch had an error on one file, compile remaining individually so valid modules still succeed
+				if need_retry:
+					def _cl_one(item):
+						py_path, mod_name, rel_posix, src_bytes, cache_obj = item
+						c_out = work_dir / f"{mod_name}.c"
+						o_out = obj_dir / f"{mod_name}.obj"
+						cmd = [
+							cc_exe, "/nologo", "/c", "/MD", "/W0", *cc_opt_flags,
+							*win64_msvc_flag, "/DCYTHON_PEP489_MULTI_PHASE_INIT=0", "/DPy_EXPORTED_SYMBOL=",
+							f"/I{py_inc}", str(c_out), f"/Fo:{o_out}"
+						]
+						r1 = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, creationflags=proc_flags)
+						if r1.returncode != 0 or not o_out.is_file():
+							return item, None
+						_store_cached_obj(o_out, cache_obj, mod_name)
+						return item, cache_obj
+
+					with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+						for item, obj_p in pool.map(_cl_one, need_retry):
+							py_path, mod_name, rel_posix, src_bytes, _co = item
+							if obj_p is not None:
+								compiled_objs[mod_name] = obj_p
+							else:
+								print(f"[G2RT]   Warning: MSVC failed '{mod_name}' -> encrypted vault")
+								if win_opts.get("strict_cython"):
+									raise RuntimeError(f"Strict Cython mode: MSVC compile failed on '{mod_name}'")
+								fallback_entries.append((mod_name, False, rel_posix, src_bytes))
+				print(f"[G2RT]   Compiled {len(cy_ready_items)} module(s) with MSVC ({opt_tag}, /MP{max_workers}).")
+			else:
+				def _cc_one_obj(item):
+					py_path, mod_name, rel_posix, src_bytes, cache_obj = item
+					c_out = work_dir / f"{mod_name}.c"
+					o_out = work_dir / f"{mod_name}.o"
+					cc_cmd = [
+						cc_exe, "-c", *cc_opt_flags, *win64_flag, "-DCYTHON_PEP489_MULTI_PHASE_INIT=0", "-DPy_EXPORTED_SYMBOL=",
+						f"-I{py_inc}", str(c_out), "-o", str(o_out)
+					]
+					r2 = subprocess.run(cc_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, creationflags=proc_flags)
+					if r2.returncode != 0 or not o_out.is_file():
+						return item, None
+					_store_cached_obj(o_out, cache_obj, mod_name)
+					return item, cache_obj
+
+				done_cnt = 0
+				total_cnt = len(cy_ready_items)
+				with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+					futures = [pool.submit(_cc_one_obj, it) for it in cy_ready_items]
+					for fut in concurrent.futures.as_completed(futures):
+						item, obj_path = fut.result()
+						py_path, mod_name, rel_posix, src_bytes, _co = item
+						done_cnt += 1
+						if obj_path is not None:
+							compiled_objs[mod_name] = obj_path
+							status = "OK"
+						else:
+							if win_opts.get("strict_cython"):
+								raise RuntimeError(f"Strict Cython mode: GCC compile failed on '{mod_name}'")
+							fallback_entries.append((mod_name, False, rel_posix, src_bytes))
+							status = "vault"
+						if done_cnt == total_cnt or done_cnt % 5 == 0 or total_cnt <= 10:
+							print(f"[G2RT]   Progress: {done_cnt}/{total_cnt} modules compiled (latest: {mod_name} -> {status})")
 
 	# Compile fallback entries into optimized bytecode (marshal, optimize=2) — zero plaintext .py source in vault!
 	pkg_buf = bytearray()
@@ -4101,12 +4510,25 @@ def build_g2rt_windows(project, name, data=(), arch=None, args=(), rename_file=N
 		pkg_buf.extend(payload_bytes)
 	pkg_comp = zlib.compress(bytes(pkg_buf), 6)
 
-	v_key = os.urandom(32)
+	# Persistent per-project signing_key (shared between launcher & g2rt.dll for G2SG + launch HMAC handshake)
+	signing_key = _get_or_create_g2rt_signing_key(slug)
+
+	# Derive ChaCha20 vault key from scattered seeds + signing_key (no adjacent static KA/KB pair!)
+	v_seed_a = os.urandom(16)
+	v_seed_b = os.urandom(16)
+	v_key = hashlib.sha256(v_seed_a + signing_key + v_seed_b).digest()
 	v_nonce = os.urandom(12)
 	boot_nonce = os.urandom(12)
 	v_enc = _chacha20_xor(v_key, v_nonce, pkg_comp, counter=1)
-	v_mask = os.urandom(32)
-	v_obf = bytes(v_key[idx] ^ v_mask[idx] for idx in range(32))
+
+	def _scatter_key32(raw32):
+		s1 = os.urandom(32)
+		s2 = os.urandom(32)
+		s3 = bytes(raw32[idx] ^ s1[idx] ^ s2[idx] ^ ((idx * 73 + 19) & 0xFF) for idx in range(32))
+		return s1, s2, s3
+
+	sk_c1, sk_c2, sk_c3 = _scatter_key32(signing_key)
+	sk_l1, sk_l2, sk_l3 = _scatter_key32(signing_key)
 
 	boot_py_src = f"""import os, sys, site, struct, zlib, marshal, runpy, traceback, ctypes, importlib.machinery, _g2rt_internal
 if sys.stdout is None:
@@ -4274,35 +4696,35 @@ except Exception:
     _g2_report(traceback.format_exc())
     sys.exit(1)
 """
-	boot_enc = _chacha20_xor(v_key, boot_nonce, boot_py_src.encode("utf-8"), counter=1)
+	# Precompile bootstrap to optimize=2 marshaled bytecode before ChaCha20 encryption (zero plaintext Python boot!)
+	boot_code_bytes = marshal.dumps(compile(boot_py_src, "<g2rt>", "exec", dont_inherit=True, optimize=2))
+	boot_enc = _chacha20_xor(v_key, boot_nonce, boot_code_bytes, counter=1)
 
-	# Embed encrypted vault & encrypted boot script via .incbin assembly (~0.02s compile instead of 20s C-array parsing!)
+	# Embed encrypted vault & encrypted bytecode boot as PE RCDATA resources (works identically on MSVC rc.exe & MinGW windres.exe!)
 	vault_bin_path = work_dir / "_g2rt_vault.bin"
 	boot_bin_path = work_dir / "_g2rt_boot.bin"
 	vault_bin_path.write_bytes(v_enc)
 	boot_bin_path.write_bytes(boot_enc)
-	sym_pref = "" if is_win64 else "_"
-	blobs_s_path = work_dir / "_g2rt_blobs.S"
-	blobs_o_path = work_dir / "_g2rt_blobs.o"
-	blobs_s_path.write_text(
-		f'.section .rodata\n'
-		f'.global {sym_pref}g2rt_vault_start\n'
-		f'.global {sym_pref}g2rt_vault_end\n'
-		f'.align 8\n'
-		f'{sym_pref}g2rt_vault_start:\n'
-		f'.incbin "{vault_bin_path.resolve().as_posix()}"\n'
-		f'{sym_pref}g2rt_vault_end:\n'
-		f'.global {sym_pref}g2rt_boot_start\n'
-		f'.global {sym_pref}g2rt_boot_end\n'
-		f'.align 8\n'
-		f'{sym_pref}g2rt_boot_start:\n'
-		f'.incbin "{boot_bin_path.resolve().as_posix()}"\n'
-		f'{sym_pref}g2rt_boot_end:\n',
+	blobs_rc_path = work_dir / "_g2rt_blobs.rc"
+	blobs_rc_path.write_text(
+		f'101 RCDATA "{vault_bin_path.resolve().as_posix()}"\n'
+		f'102 RCDATA "{boot_bin_path.resolve().as_posix()}"\n',
 		encoding="utf-8",
 	)
-	r_blobs = subprocess.run([gcc_exe, "-c", str(blobs_s_path), "-o", str(blobs_o_path)], capture_output=True, text=True, env=run_env)
-	if r_blobs.returncode != 0 or not blobs_o_path.is_file():
-		raise RuntimeError(f"G2RT binary blob assembly failed:\n{r_blobs.stderr}")
+	if cc_kind == "msvc":
+		blobs_res_path = work_dir / "_g2rt_blobs.res"
+		r_blobs = subprocess.run(
+			[rc_exe, "/nologo", f"/fo{blobs_res_path}", str(blobs_rc_path)],
+			capture_output=True, text=True, env=run_env
+		)
+	else:
+		blobs_res_path = work_dir / "_g2rt_blobs.res.o"
+		r_blobs = subprocess.run(
+			[rc_exe, str(blobs_rc_path), "-O", "coff", "-o", str(blobs_res_path)],
+			capture_output=True, text=True, env=run_env
+		)
+	if r_blobs.returncode != 0 or not blobs_res_path.is_file():
+		raise RuntimeError(f"G2RT resource blob compile failed:\n{r_blobs.stderr or r_blobs.stdout}")
 
 	extern_decls = "\n".join(f"extern PyObject* PyInit_{m}(void);" for m in sorted(compiled_objs))
 	inittab_rows = "\n".join(f'    {{"{m}", PyInit_{m}}},' for m in sorted(compiled_objs))
@@ -4312,23 +4734,114 @@ except Exception:
 
 	core_c = f"""#define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <marshal.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <windows.h>
 
 {extern_decls}
 
-extern const uint8_t g2rt_vault_start[];
-extern const uint8_t g2rt_vault_end[];
-extern const uint8_t g2rt_boot_start[];
-extern const uint8_t g2rt_boot_end[];
+static HMODULE g_hSelf = NULL;
+
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {{
+    (void)lpReserved;
+    if (fdwReason == DLL_PROCESS_ATTACH) {{
+        g_hSelf = hinstDLL;
+        DisableThreadLibraryCalls(hinstDLL);
+    }}
+    return TRUE;
+}}
+
+static const uint8_t G2_SK1[32] = {{{_c_byte_array(sk_c1)}}};
 
 static struct _inittab g2rt_inittab[] = {{
 {inittab_rows}
     {{NULL, NULL}}
 }};
+
+/* Compact self-contained SHA-256 + HMAC-SHA256 */
+typedef struct {{
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t data[64];
+    size_t datalen;
+}} G2CSha;
+
+static const uint32_t G2C_K[64] = {{
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+}};
+static inline uint32_t c_rotr32(uint32_t x, int n) {{ return (x >> n) | (x << (32 - n)); }}
+static void c_sha_tx(G2CSha *ctx, const uint8_t d[64]) {{
+    uint32_t m[64];
+    for (int i = 0; i < 16; ++i)
+        m[i] = ((uint32_t)d[i*4]<<24)|((uint32_t)d[i*4+1]<<16)|((uint32_t)d[i*4+2]<<8)|((uint32_t)d[i*4+3]);
+    for (int i = 16; i < 64; ++i) {{
+        uint32_t s0 = c_rotr32(m[i-15],7)^c_rotr32(m[i-15],18)^(m[i-15]>>3);
+        uint32_t s1 = c_rotr32(m[i-2],17)^c_rotr32(m[i-2],19)^(m[i-2]>>10);
+        m[i] = m[i-16] + s0 + m[i-7] + s1;
+    }}
+    uint32_t a=ctx->state[0],b=ctx->state[1],c=ctx->state[2],d0=ctx->state[3],e=ctx->state[4],f=ctx->state[5],g=ctx->state[6],h=ctx->state[7];
+    for (int i = 0; i < 64; ++i) {{
+        uint32_t S1 = c_rotr32(e,6)^c_rotr32(e,11)^c_rotr32(e,25);
+        uint32_t ch = (e&f)^((~e)&g);
+        uint32_t t1 = h + S1 + ch + G2C_K[i] + m[i];
+        uint32_t S0 = c_rotr32(a,2)^c_rotr32(a,13)^c_rotr32(a,22);
+        uint32_t maj = (a&b)^(a&c)^(b&c);
+        uint32_t t2 = S0 + maj;
+        h=g; g=f; f=e; e=d0+t1; d0=c; c=b; b=a; a=t1+t2;
+    }}
+    ctx->state[0]+=a; ctx->state[1]+=b; ctx->state[2]+=c; ctx->state[3]+=d0;
+    ctx->state[4]+=e; ctx->state[5]+=f; ctx->state[6]+=g; ctx->state[7]+=h;
+}}
+static void c_sha_init(G2CSha *ctx) {{
+    ctx->datalen = 0; ctx->bitlen = 0;
+    ctx->state[0]=0x6a09e667u; ctx->state[1]=0xbb67ae85u; ctx->state[2]=0x3c6ef372u; ctx->state[3]=0xa54ff53au;
+    ctx->state[4]=0x510e527fu; ctx->state[5]=0x9b05688cu; ctx->state[6]=0x1f83d9abu; ctx->state[7]=0x5be0cd19u;
+}}
+static void c_sha_upd(G2CSha *ctx, const uint8_t *data, size_t len) {{
+    for (size_t i = 0; i < len; ++i) {{
+        ctx->data[ctx->datalen++] = data[i];
+        if (ctx->datalen == 64) {{ c_sha_tx(ctx, ctx->data); ctx->bitlen += 512; ctx->datalen = 0; }}
+    }}
+}}
+static void c_sha_fin(G2CSha *ctx, uint8_t out[32]) {{
+    size_t i = ctx->datalen;
+    ctx->data[i++] = 0x80;
+    if (i > 56) {{ while (i < 64) ctx->data[i++] = 0; c_sha_tx(ctx, ctx->data); i = 0; }}
+    while (i < 56) ctx->data[i++] = 0;
+    ctx->bitlen += (uint64_t)ctx->datalen * 8u;
+    for (int j = 7; j >= 0; --j) ctx->data[56 + (7 - j)] = (uint8_t)(ctx->bitlen >> (j * 8));
+    c_sha_tx(ctx, ctx->data);
+    for (int j = 0; j < 8; ++j) {{
+        out[j*4]=(uint8_t)(ctx->state[j]>>24); out[j*4+1]=(uint8_t)(ctx->state[j]>>16);
+        out[j*4+2]=(uint8_t)(ctx->state[j]>>8); out[j*4+3]=(uint8_t)(ctx->state[j]);
+    }}
+}}
+static void c_hmac_sha256(const uint8_t key[32], const uint8_t *msg, size_t len, uint8_t out[32]) {{
+    uint8_t ipad[64], opad[64], inner[32];
+    for (int i = 0; i < 64; ++i) {{
+        uint8_t kb = (i < 32) ? key[i] : 0;
+        ipad[i] = (uint8_t)(kb ^ 0x36u);
+        opad[i] = (uint8_t)(kb ^ 0x5cu);
+    }}
+    G2CSha ctx;
+    c_sha_init(&ctx); c_sha_upd(&ctx, ipad, 64); c_sha_upd(&ctx, msg, len); c_sha_fin(&ctx, inner);
+    c_sha_init(&ctx); c_sha_upd(&ctx, opad, 64); c_sha_upd(&ctx, inner, 32); c_sha_fin(&ctx, out);
+    SecureZeroMemory(ipad, 64); SecureZeroMemory(opad, 64); SecureZeroMemory(inner, 32);
+}}
+
+static const uint8_t G2_SK2[32] = {{{_c_byte_array(sk_c2)}}};
+static const uint8_t G2_SA[16] = {{{_c_byte_array(v_seed_a)}}};
 
 static inline uint32_t rotl32(uint32_t v, int c) {{ return (v << c) | (v >> (32 - c)); }}
 static inline uint32_t load32(const uint8_t *p) {{
@@ -4344,16 +4857,34 @@ static void qr(uint32_t *x, int a, int b, int c, int d) {{
     x[c] += x[d]; x[b] = rotl32(x[b] ^ x[c], 7);
 }}
 
-static const uint8_t G2RT_KA[32] = {{{_c_byte_array(v_obf)}}};
-static const uint8_t G2RT_KB[32] = {{{_c_byte_array(v_mask)}}};
 static const uint8_t G2RT_NONCE[12] = {{{_c_byte_array(v_nonce)}}};
 static const uint8_t G2RT_BOOT_NONCE[12] = {{{_c_byte_array(boot_nonce)}}};
+static const uint8_t G2_SB[16] = {{{_c_byte_array(v_seed_b)}}};
+static const uint8_t G2_SK3[32] = {{{_c_byte_array(sk_c3)}}};
 static int g2rt_vault_consumed = 0;
+
+static void g2_reconstruct_sk(uint8_t sk[32]) {{
+    for (int i = 0; i < 32; ++i) {{
+        sk[i] = (uint8_t)(G2_SK1[i] ^ G2_SK2[i] ^ G2_SK3[i] ^ ((i * 73 + 19) & 0xFF));
+    }}
+}}
+
+static void g2_derive_vkey(uint8_t vkey[32]) {{
+    uint8_t sk[32];
+    g2_reconstruct_sk(sk);
+    G2CSha ctx;
+    c_sha_init(&ctx);
+    c_sha_upd(&ctx, G2_SA, 16);
+    c_sha_upd(&ctx, sk, 32);
+    c_sha_upd(&ctx, G2_SB, 16);
+    c_sha_fin(&ctx, vkey);
+    SecureZeroMemory(sk, 32);
+}}
 
 static int g2rt_chacha_xor(const uint8_t *nonce12, uint8_t *buf, size_t len) {{
     if (!nonce12 || !buf) return -1;
     uint8_t key[32];
-    for (int i = 0; i < 32; i++) key[i] = (uint8_t)(G2RT_KA[i] ^ G2RT_KB[i]);
+    g2_derive_vkey(key);
     uint32_t st[16];
     st[0] = 0x61707865u; st[1] = 0x3320646eu; st[2] = 0x79622d32u; st[3] = 0x6b206574u;
     for (int i = 0; i < 8; i++) st[4 + i] = load32(key + i * 4);
@@ -4380,16 +4911,32 @@ static int g2rt_chacha_xor(const uint8_t *nonce12, uint8_t *buf, size_t len) {{
     return 0;
 }}
 
+static const uint8_t* g2_load_rcdata(int res_id, size_t *out_len) {{
+    *out_len = 0;
+    if (!g_hSelf) return NULL;
+    HRSRC hr = FindResourceW(g_hSelf, MAKEINTRESOURCEW(res_id), MAKEINTRESOURCEW(10));
+    if (!hr) return NULL;
+    DWORD sz = SizeofResource(g_hSelf, hr);
+    HGLOBAL hg = LoadResource(g_hSelf, hr);
+    if (!hg) return NULL;
+    const uint8_t *ptr = (const uint8_t*)LockResource(hg);
+    if (!ptr) return NULL;
+    *out_len = (size_t)sz;
+    return ptr;
+}}
+
 static PyObject* g2rt_pop_vault(PyObject *self, PyObject *args) {{
+    (void)self; (void)args;
     if (g2rt_vault_consumed) {{
         Py_RETURN_NONE;
     }}
     g2rt_vault_consumed = 1;
-    size_t n = (size_t)(g2rt_vault_end - g2rt_vault_start);
+    size_t n = 0;
+    const uint8_t *vptr = g2_load_rcdata(101, &n);
     uint8_t *tmp = (uint8_t*)malloc(n ? n : 1);
     if (!tmp) return PyErr_NoMemory();
-    if (n > 0) {{
-        memcpy(tmp, g2rt_vault_start, n);
+    if (n > 0 && vptr) {{
+        memcpy(tmp, vptr, n);
         g2rt_chacha_xor(G2RT_NONCE, tmp, n);
     }}
     PyObject *res = PyBytes_FromStringAndSize((const char*)tmp, (Py_ssize_t)n);
@@ -4417,7 +4964,32 @@ static struct _inittab g2rt_sys_inittab[] = {{
 }};
 
 __declspec(dllexport)
-int g2rt_run(const wchar_t *exe_path, const wchar_t *app_dir, const wchar_t *rt_dir, int argc, wchar_t **argv) {{
+int g2rt_run(const wchar_t *exe_path, const wchar_t *app_dir, const wchar_t *rt_dir, int argc, wchar_t **argv, const uint8_t *nonce16, const uint8_t *token32) {{
+    /* 1. Verify per-launch HMAC-SHA256 handshake from authentic launcher */
+    if (!nonce16 || !token32 || !rt_dir || !rt_dir[0]) return 7;
+    uint8_t sk[32], msg[20], expected[32];
+    g2_reconstruct_sk(sk);
+    memcpy(msg, nonce16, 16);
+    uint32_t pid = (uint32_t)GetCurrentProcessId();
+    store32(msg + 16, pid);
+    c_hmac_sha256(sk, msg, 20, expected);
+    SecureZeroMemory(sk, 32);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; ++i) diff |= (uint8_t)(expected[i] ^ token32[i]);
+    SecureZeroMemory(expected, 32);
+    if (diff != 0) return 7;
+
+    /* 2. Verify loaded pythonXY.dll actually resides inside verified rt_dir */
+    HMODULE hPyMod = GetModuleHandleW(L"python{py_tag}.dll");
+    if (hPyMod) {{
+        wchar_t loaded_py[1024];
+        DWORD nlen = GetModuleFileNameW(hPyMod, loaded_py, 1024);
+        size_t rt_len = wcslen(rt_dir);
+        if (nlen == 0 || nlen <= rt_len || _wcsnicmp(loaded_py, rt_dir, rt_len) != 0) {{
+            return 8;
+        }}
+    }}
+
     PyImport_ExtendInittab(g2rt_sys_inittab);
     PyImport_ExtendInittab(g2rt_inittab);
 
@@ -4455,62 +5027,121 @@ int g2rt_run(const wchar_t *exe_path, const wchar_t *app_dir, const wchar_t *rt_
         return 1;
     }}
 
-    size_t blen = (size_t)(g2rt_boot_end - g2rt_boot_start);
-    char *boot_buf = (char*)malloc(blen + 1);
+    /* 3. Decrypt & execute precompiled bytecode bootstrap (zero plaintext Python, zero PyRun_SimpleString) */
+    size_t blen = 0;
+    const uint8_t *bptr = g2_load_rcdata(102, &blen);
+    if (!bptr || blen == 0) {{
+        Py_FinalizeEx();
+        return 2;
+    }}
+    uint8_t *boot_buf = (uint8_t*)malloc(blen);
     if (!boot_buf) {{
         Py_FinalizeEx();
         return 2;
     }}
-    memcpy(boot_buf, g2rt_boot_start, blen);
-    g2rt_chacha_xor(G2RT_BOOT_NONCE, (uint8_t*)boot_buf, blen);
-    boot_buf[blen] = '\\0';
+    memcpy(boot_buf, bptr, blen);
+    g2rt_chacha_xor(G2RT_BOOT_NONCE, boot_buf, blen);
 
-    int rc = PyRun_SimpleString(boot_buf);
+    PyObject *co = PyMarshal_ReadObjectFromString((const char*)boot_buf, (Py_ssize_t)blen);
     SecureZeroMemory(boot_buf, blen);
     free(boot_buf);
+
+    int rc = 0;
+    if (!co) {{
+        PyErr_Clear();
+        rc = 3;
+    }} else {{
+        PyObject *main_mod = PyImport_AddModule("__main__");
+        PyObject *main_dict = main_mod ? PyModule_GetDict(main_mod) : NULL;
+        if (main_dict) {{
+            PyObject *res = PyEval_EvalCode(co, main_dict, main_dict);
+            if (!res) {{
+                if (PyErr_ExceptionMatches(PyExc_SystemExit)) {{
+                    PyErr_Clear();
+                    rc = 0;
+                }} else {{
+                    PyErr_Print();
+                    rc = 1;
+                }}
+            }} else {{
+                Py_DECREF(res);
+            }}
+        }} else {{
+            rc = 3;
+        }}
+        Py_DECREF(co);
+    }}
     Py_FinalizeEx();
     return rc;
 }}
 """
 	core_c_path = work_dir / "_g2rt_core.c"
-	core_o_path = work_dir / "_g2rt_core.o"
 	core_c_path.write_text(core_c, encoding="utf-8")
 
-	r_core = subprocess.run(
-		[gcc_exe, "-c", "-O2", *win64_flag, f"-I{py_inc}", str(core_c_path), "-o", str(core_o_path)],
-		capture_output=True, text=True, env=run_env
-	)
-	if r_core.returncode != 0:
-		raise RuntimeError(f"G2RT core compile failed:\n{r_core.stderr}")
+	def_path = work_dir / "_g2rt.def"
+	def_path.write_text("EXPORTS\n    g2rt_run\n", encoding="utf-8")
 
 	target_dist = Path(out_dir) if out_dir else (app_root / "dist" / str(name))
 	target_dist.mkdir(parents=True, exist_ok=True)
 	g2rt_dll_path = target_dist / "g2rt.dll"
 
-	link_cmd = [
-		gcc_exe, "-shared", "-O2", "-s", "-static-libgcc",
-		str(core_o_path),
-		str(blobs_o_path),
-		*[str(compiled_objs[m]) for m in sorted(compiled_objs)],
-		str(py_dll),
-		"-luser32",
-		"-o", str(g2rt_dll_path)
-	]
-	print(f"[G2RT] Step 3/5: Building core module ({g2rt_dll_path.name})...")
+	print(f"[G2RT] Step 3/5: Building hardened core module ({g2rt_dll_path.name})...")
+	if cc_kind == "msvc":
+		core_o_path = work_dir / "_g2rt_core.obj"
+		r_core = subprocess.run(
+			[cc_exe, "/nologo", "/c", "/MD", "/O2", "/W0", *win64_msvc_flag, f"/I{py_inc}", str(core_c_path), f"/Fo:{core_o_path}"],
+			capture_output=True, text=True, env=run_env
+		)
+		if r_core.returncode != 0 or not core_o_path.is_file():
+			raise RuntimeError(f"G2RT core compile failed:\n{r_core.stderr or r_core.stdout}")
+		link_cmd = [
+			link_exe, "/nologo", "/DLL", "/OPT:REF", "/OPT:ICF", "/DEBUG:NONE",
+			f"/DEF:{def_path}", f"/OUT:{g2rt_dll_path}",
+			str(core_o_path),
+			str(blobs_res_path),
+			*[str(compiled_objs[m]) for m in sorted(compiled_objs)],
+			str(py_lib),
+			"user32.lib", "kernel32.lib",
+		]
+	else:
+		core_o_path = work_dir / "_g2rt_core.o"
+		r_core = subprocess.run(
+			[cc_exe, "-c", "-O2", "-pipe", *win64_flag, f"-I{py_inc}", str(core_c_path), "-o", str(core_o_path)],
+			capture_output=True, text=True, env=run_env
+		)
+		if r_core.returncode != 0 or not core_o_path.is_file():
+			raise RuntimeError(f"G2RT core compile failed:\n{r_core.stderr}")
+		link_cmd = [
+			cc_exe, "-shared", "-O2", "-s", "-static-libgcc", "-Wl,--exclude-all-symbols",
+			str(core_o_path),
+			str(blobs_res_path),
+			*[str(compiled_objs[m]) for m in sorted(compiled_objs)],
+			str(def_path),
+			str(py_dll),
+			"-luser32",
+			"-o", str(g2rt_dll_path)
+		]
+
 	r_link = subprocess.run(link_cmd, capture_output=True, text=True, env=run_env)
 	if r_link.returncode != 0 or not g2rt_dll_path.is_file():
-		raise RuntimeError(f"G2RT DLL link failed:\n{r_link.stderr}")
+		raise RuntimeError(f"G2RT DLL link failed:\n{r_link.stderr or r_link.stdout}")
 
-	# Sign g2rt.dll with persistent per-project key (prevents tampering while allowing core-only updates!)
-	signing_key = _get_or_create_g2rt_signing_key(slug)
+	# Clean up MSVC linker sidecar .lib/.exp from dist/ (not needed at runtime)
+	for sidecar in (target_dist / "g2rt.lib", target_dist / "g2rt.exp"):
+		try:
+			if sidecar.exists():
+				sidecar.unlink()
+		except OSError:
+			pass
+
+	# Sign g2rt.dll with RFC 2104 HMAC-SHA256 using persistent per-project key
 	_sign_g2rt_dll(g2rt_dll_path, signing_key)
-	sig_mask = os.urandom(32)
-	sig_obf = bytes(signing_key[idx] ^ sig_mask[idx] for idx in range(32))
 
-	# Lightweight C launcher (< 60 KB) with:
+	# Lightweight C launcher (< 120 KB) with:
 	# 1. Built-in --apply-update / --wait-pid / --pending-dir / --cleanup-old (BEFORE loading any DLL!)
-	# 2. Keyed SHA-256 verification of g2rt.dll + auto-rollback from g2rt.dll.bak
-	# 3. Multi-threaded G2PK runtime extraction
+	# 2. Compressed G2PZ multi-threaded extraction via Windows native ntdll!RtlDecompressBufferEx/RtlDecompressBuffer
+	# 3. SHA-256 integrity verification of pythonXY.dll & pythonXY.zip in %LOCALAPPDATA%\G2RT\ (auto-heals if tampered!)
+	# 4. RFC 2104 HMAC-SHA256 verification of g2rt.dll + auto-rollback from g2rt.dll.bak + per-launch handshake token
 	launcher_c = f"""#include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -4518,12 +5149,16 @@ int g2rt_run(const wchar_t *exe_path, const wchar_t *app_dir, const wchar_t *rt_
 #include <string.h>
 #include <wchar.h>
 
-typedef int (*g2rt_run_fn)(const wchar_t*, const wchar_t*, const wchar_t*, int, wchar_t**);
+typedef int (*g2rt_run_fn)(const wchar_t*, const wchar_t*, const wchar_t*, int, wchar_t**, const uint8_t*, const uint8_t*);
+typedef LONG (NTAPI *RtlGetCompWS_fn)(USHORT, PULONG, PULONG);
+typedef LONG (NTAPI *RtlDecompBuf_fn)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG);
+typedef LONG (NTAPI *RtlDecompBufEx_fn)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG, PVOID);
 
-static const uint8_t G2SG_KA[32] = {{{_c_byte_array(sig_obf)}}};
-static const uint8_t G2SG_KB[32] = {{{_c_byte_array(sig_mask)}}};
+static const uint8_t G2SG_S1[32] = {{{_c_byte_array(sk_l1)}}};
+static const uint8_t G2_PYDLL_SHA[32] = {{{_c_byte_array(rt_hashes['pydll_sha'])}}};
+static const uint8_t G2_PYZIP_SHA[32] = {{{_c_byte_array(rt_hashes['pyzip_sha'])}}};
 
-/* --- Compact self-contained SHA-256 (zero external DLL dependencies) --- */
+/* --- Compact self-contained SHA-256 + HMAC-SHA256 (zero external DLL dependencies) --- */
 typedef struct {{
     uint32_t state[8];
     uint64_t bitlen;
@@ -4599,37 +5234,87 @@ static void s256_final(G2Sha256 *ctx, uint8_t hash[32]) {{
     }}
 }}
 
+static const uint8_t G2SG_S2[32] = {{{_c_byte_array(sk_l2)}}};
+
+static void hmac_sha256(const uint8_t key[32], const uint8_t *msg, size_t len, uint8_t out[32]) {{
+    uint8_t ipad[64], opad[64], inner[32];
+    for (int i = 0; i < 64; ++i) {{
+        uint8_t kb = (i < 32) ? key[i] : 0;
+        ipad[i] = (uint8_t)(kb ^ 0x36u);
+        opad[i] = (uint8_t)(kb ^ 0x5cu);
+    }}
+    G2Sha256 ctx;
+    s256_init(&ctx); s256_update(&ctx, ipad, 64); s256_update(&ctx, msg, len); s256_final(&ctx, inner);
+    s256_init(&ctx); s256_update(&ctx, opad, 64); s256_update(&ctx, inner, 32); s256_final(&ctx, out);
+    SecureZeroMemory(ipad, 64); SecureZeroMemory(opad, 64); SecureZeroMemory(inner, 32);
+}}
+
+static const uint8_t G2SG_S3[32] = {{{_c_byte_array(sk_l3)}}};
+
+static void load_signing_key(uint8_t key[32]) {{
+    for (int i = 0; i < 32; ++i) {{
+        key[i] = (uint8_t)(G2SG_S1[i] ^ G2SG_S2[i] ^ G2SG_S3[i] ^ ((i * 73 + 19) & 0xFF));
+    }}
+}}
+
+static int verify_file_sha256(const wchar_t *path, const uint8_t expected[32]) {{
+    HANDLE hF = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hF == INVALID_HANDLE_VALUE) return 0;
+    G2Sha256 ctx;
+    s256_init(&ctx);
+    uint8_t buf[65536];
+    DWORD rd = 0;
+    while (ReadFile(hF, buf, sizeof(buf), &rd, NULL) && rd > 0) {{
+        s256_update(&ctx, buf, rd);
+    }}
+    CloseHandle(hF);
+    uint8_t digest[32];
+    s256_final(&ctx, digest);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; ++i) diff |= (uint8_t)(digest[i] ^ expected[i]);
+    return diff == 0;
+}}
+
 static int verify_g2rt_dll(const wchar_t *dll_path) {{
     HANDLE hF = CreateFileW(dll_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hF == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER fsz;
     if (!GetFileSizeEx(hF, &fsz) || fsz.QuadPart <= 36) {{ CloseHandle(hF); return 0; }}
     uint64_t body_len = (uint64_t)fsz.QuadPart - 36u;
-    uint8_t key[32];
-    for (int i = 0; i < 32; ++i) key[i] = (uint8_t)(G2SG_KA[i] ^ G2SG_KB[i]);
+    uint8_t key[32], ipad[64], opad[64];
+    load_signing_key(key);
+    for (int i = 0; i < 64; ++i) {{
+        uint8_t kb = (i < 32) ? key[i] : 0;
+        ipad[i] = (uint8_t)(kb ^ 0x36u);
+        opad[i] = (uint8_t)(kb ^ 0x5cu);
+    }}
+    SecureZeroMemory(key, sizeof(key));
     G2Sha256 ctx;
     s256_init(&ctx);
-    s256_update(&ctx, key, 32);
+    s256_update(&ctx, ipad, 64);
     uint8_t buf[65536];
     uint64_t rem = body_len;
     DWORD rd = 0;
     while (rem > 0) {{
         DWORD to_read = (rem > sizeof(buf)) ? (DWORD)sizeof(buf) : (DWORD)rem;
         if (!ReadFile(hF, buf, to_read, &rd, NULL) || rd == 0) {{
-            SecureZeroMemory(key, sizeof(key)); CloseHandle(hF); return 0;
+            SecureZeroMemory(ipad, 64); SecureZeroMemory(opad, 64); CloseHandle(hF); return 0;
         }}
         s256_update(&ctx, buf, rd);
         rem -= rd;
     }}
     uint8_t tail[36];
     if (!ReadFile(hF, tail, 36, &rd, NULL) || rd != 36) {{
-        SecureZeroMemory(key, sizeof(key)); CloseHandle(hF); return 0;
+        SecureZeroMemory(ipad, 64); SecureZeroMemory(opad, 64); CloseHandle(hF); return 0;
     }}
     CloseHandle(hF);
-    s256_update(&ctx, key, 32);
-    uint8_t digest[32];
+    uint8_t inner[32], digest[32];
+    s256_final(&ctx, inner);
+    s256_init(&ctx);
+    s256_update(&ctx, opad, 64);
+    s256_update(&ctx, inner, 32);
     s256_final(&ctx, digest);
-    SecureZeroMemory(key, sizeof(key));
+    SecureZeroMemory(ipad, 64); SecureZeroMemory(opad, 64); SecureZeroMemory(inner, 32);
     if (memcmp(tail, "G2SG", 4) != 0) return 0;
     uint8_t diff = 0;
     for (int i = 0; i < 32; ++i) diff |= (uint8_t)(digest[i] ^ tail[4 + i]);
@@ -4804,7 +5489,9 @@ static int apply_pending_update(const wchar_t *exe_path, const wchar_t *app_dir,
 typedef struct {{
     wchar_t full_path[1024];
     uint64_t data_off;
-    uint64_t data_size;
+    uint64_t comp_size;
+    uint64_t orig_size;
+    uint8_t comp_fmt;
 }} G2Entry;
 
 typedef struct {{
@@ -4814,6 +5501,9 @@ typedef struct {{
     G2Entry *entries;
     LONG count;
     volatile LONG next_idx;
+    RtlDecompBuf_fn pDecomp;
+    RtlDecompBufEx_fn pDecompEx;
+    ULONG ws_size;
 }} G2ExtractCtx;
 
 static void xor_read(unsigned char *dst, const unsigned char *base, uint64_t pos, size_t len, const unsigned char kbytes[4]) {{
@@ -4825,25 +5515,48 @@ static void xor_read(unsigned char *dst, const unsigned char *base, uint64_t pos
 static DWORD WINAPI extract_worker(LPVOID arg) {{
     G2ExtractCtx *ctx = (G2ExtractCtx *)arg;
     unsigned char buf[65536];
+    void *work_sp = (ctx->ws_size > 0) ? HeapAlloc(GetProcessHeap(), 0, ctx->ws_size) : NULL;
     for (;;) {{
         LONG idx = InterlockedIncrement(&ctx->next_idx) - 1;
         if (idx >= ctx->count) break;
         const G2Entry *e = &ctx->entries[idx];
         HANDLE hOut = CreateFileW(e->full_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hOut == INVALID_HANDLE_VALUE) continue;
-        uint64_t rem = e->data_size;
-        uint64_t cur = e->data_off;
-        while (rem > 0) {{
-            DWORD chunk = (rem > sizeof(buf)) ? (DWORD)sizeof(buf) : (DWORD)rem;
-            if (cur + chunk > ctx->total_size) break;
-            xor_read(buf, ctx->base, cur, chunk, ctx->kbytes);
-            DWORD wr = 0;
-            WriteFile(hOut, buf, chunk, &wr, NULL);
-            cur += chunk;
-            rem -= chunk;
+        if (e->comp_fmt == 0) {{
+            uint64_t rem = e->comp_size;
+            uint64_t cur = e->data_off;
+            while (rem > 0) {{
+                DWORD chunk = (rem > sizeof(buf)) ? (DWORD)sizeof(buf) : (DWORD)rem;
+                if (cur + chunk > ctx->total_size) break;
+                xor_read(buf, ctx->base, cur, chunk, ctx->kbytes);
+                DWORD wr = 0;
+                WriteFile(hOut, buf, chunk, &wr, NULL);
+                cur += chunk;
+                rem -= chunk;
+            }}
+        }} else if (e->data_off + e->comp_size <= ctx->total_size && e->orig_size > 0 && e->orig_size < 256ULL * 1024ULL * 1024ULL) {{
+            unsigned char *cbuf = (unsigned char*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)e->comp_size);
+            unsigned char *obuf = (unsigned char*)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)e->orig_size);
+            if (cbuf && obuf) {{
+                xor_read(cbuf, ctx->base, e->data_off, (size_t)e->comp_size, ctx->kbytes);
+                ULONG out_sz = 0;
+                LONG st = -1;
+                if (e->comp_fmt == 4 && ctx->pDecompEx && work_sp) {{
+                    st = ctx->pDecompEx(4, obuf, (ULONG)e->orig_size, cbuf, (ULONG)e->comp_size, &out_sz, work_sp);
+                }} else if (e->comp_fmt == 2 && ctx->pDecomp) {{
+                    st = ctx->pDecomp(2, obuf, (ULONG)e->orig_size, cbuf, (ULONG)e->comp_size, &out_sz);
+                }}
+                if (st == 0 && out_sz > 0) {{
+                    DWORD wr = 0;
+                    WriteFile(hOut, obuf, out_sz, &wr, NULL);
+                }}
+            }}
+            if (cbuf) HeapFree(GetProcessHeap(), 0, cbuf);
+            if (obuf) HeapFree(GetProcessHeap(), 0, obuf);
         }}
         CloseHandle(hOut);
     }}
+    if (work_sp) HeapFree(GetProcessHeap(), 0, work_sp);
     return 0;
 }}
 
@@ -4866,7 +5579,9 @@ static int extract_overlay(const wchar_t *exe_path, uint64_t offset, uint64_t si
 
     unsigned char hdr8[8];
     xor_read(hdr8, base, 0, 8, kbytes);
-    if (memcmp(hdr8, "G2PK", 4) != 0) {{
+    int is_g2pz = (memcmp(hdr8, "G2PZ", 4) == 0);
+    int is_g2pk = (memcmp(hdr8, "G2PK", 4) == 0);
+    if (!is_g2pz && !is_g2pk) {{
         UnmapViewOfFile(view); CloseHandle(hMap); CloseHandle(hIn);
         return 0;
     }}
@@ -4888,18 +5603,30 @@ static int extract_overlay(const wchar_t *exe_path, uint64_t offset, uint64_t si
     char p_utf8[1024];
     wchar_t p_wide[MAX_PATH];
     uint32_t valid_count = 0;
+    uint64_t rec_tail = is_g2pz ? 25u : 16u;
     for (uint32_t i = 0; i < count && pos + 2 <= size; ++i) {{
         unsigned char len2[2];
         xor_read(len2, base, pos, 2, kbytes); pos += 2;
         uint16_t plen = (uint16_t)(len2[0] | ((uint16_t)len2[1] << 8));
-        if (plen == 0 || plen >= sizeof(p_utf8) || pos + plen + 16 > size) break;
+        if (plen == 0 || plen >= sizeof(p_utf8) || pos + plen + rec_tail > size) break;
         xor_read((unsigned char *)p_utf8, base, pos, plen, kbytes); pos += plen;
         p_utf8[plen] = 0;
-        unsigned char offsz[16];
-        xor_read(offsz, base, pos, 16, kbytes); pos += 16;
-        uint64_t doff = 0, dsz = 0;
-        memcpy(&doff, offsz, 8);
-        memcpy(&dsz, offsz + 8, 8);
+        uint64_t doff = 0, csz = 0, osz = 0;
+        uint8_t cfmt = 0;
+        if (is_g2pz) {{
+            unsigned char rec[25];
+            xor_read(rec, base, pos, 25, kbytes); pos += 25;
+            memcpy(&doff, rec, 8);
+            memcpy(&csz, rec + 8, 8);
+            memcpy(&osz, rec + 16, 8);
+            cfmt = rec[24];
+        }} else {{
+            unsigned char offsz[16];
+            xor_read(offsz, base, pos, 16, kbytes); pos += 16;
+            memcpy(&doff, offsz, 8);
+            memcpy(&csz, offsz + 8, 8);
+            osz = csz;
+        }}
 
         int wlen = MultiByteToWideChar(CP_UTF8, 0, p_utf8, -1, p_wide, MAX_PATH);
         if (wlen <= 0) continue;
@@ -4909,17 +5636,38 @@ static int extract_overlay(const wchar_t *exe_path, uint64_t offset, uint64_t si
         swprintf(entries[valid_count].full_path, 1024, L"%ls\\\\%ls", rt_dir, p_wide);
         ensure_parent_dirs(entries[valid_count].full_path);
         entries[valid_count].data_off = doff;
-        entries[valid_count].data_size = dsz;
+        entries[valid_count].comp_size = csz;
+        entries[valid_count].orig_size = osz;
+        entries[valid_count].comp_fmt = cfmt;
         valid_count++;
     }}
 
     G2ExtractCtx ctx;
+    ZeroMemory(&ctx, sizeof(ctx));
     ctx.base = base;
     ctx.total_size = size;
     memcpy(ctx.kbytes, kbytes, 4);
     ctx.entries = entries;
     ctx.count = (LONG)valid_count;
     ctx.next_idx = 0;
+
+    HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
+    if (hNt) {{
+        RtlGetCompWS_fn pGetWS = (RtlGetCompWS_fn)GetProcAddress(hNt, "RtlGetCompressionWorkSpaceSize");
+        ctx.pDecomp = (RtlDecompBuf_fn)GetProcAddress(hNt, "RtlDecompressBuffer");
+        ctx.pDecompEx = (RtlDecompBufEx_fn)GetProcAddress(hNt, "RtlDecompressBufferEx");
+        if (pGetWS) {{
+            ULONG ws_b = 0, ws_f = 0;
+            if (pGetWS(4, &ws_b, &ws_f) == 0) {{
+                ULONG need = (ws_b > ws_f) ? ws_b : ws_f;
+                if (need > ctx.ws_size) ctx.ws_size = need;
+            }}
+            if (pGetWS(2, &ws_b, &ws_f) == 0) {{
+                ULONG need = (ws_b > ws_f) ? ws_b : ws_f;
+                if (need > ctx.ws_size) ctx.ws_size = need;
+            }}
+        }}
+    }}
 
     SYSTEM_INFO sysinfo;
     GetSystemInfo(&sysinfo);
@@ -5014,7 +5762,7 @@ int wmain(int argc, wchar_t **argv) {{
     CloseHandle(hFile);
     if (memcmp(magic, "G2RT", 4) != 0) return 3;
 
-    wchar_t local_app[MAX_PATH], base_dir[MAX_PATH], rt_name[MAX_PATH], rt_dir[MAX_PATH], py_dll[MAX_PATH], g2_dll[1024], g2_bak[1024], done_stamp[MAX_PATH];
+    wchar_t local_app[MAX_PATH], base_dir[MAX_PATH], rt_name[MAX_PATH], rt_dir[MAX_PATH], py_dll[MAX_PATH], py_zip[MAX_PATH], g2_dll[1024], g2_bak[1024], done_stamp[MAX_PATH];
     if (!GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH)) {{
         GetTempPathW(MAX_PATH, local_app);
     }}
@@ -5023,10 +5771,14 @@ int wmain(int argc, wchar_t **argv) {{
     swprintf(rt_name, MAX_PATH, L"{slug}_%08x", rhash);
     swprintf(rt_dir, MAX_PATH, L"%ls\\\\%ls", base_dir, rt_name);
     swprintf(py_dll, MAX_PATH, L"%ls\\\\python{py_tag}.dll", rt_dir);
+    swprintf(py_zip, MAX_PATH, L"%ls\\\\python{py_tag}.zip", rt_dir);
     swprintf(done_stamp, MAX_PATH, L"%ls\\\\.g2rt_complete", rt_dir);
 
-    if (GetFileAttributesW(done_stamp) == INVALID_FILE_ATTRIBUTES || GetFileAttributesW(py_dll) == INVALID_FILE_ATTRIBUTES) {{
-        cleanup_old_runtimes(base_dir, L"{slug}_", rt_name);
+    int rt_ok = (GetFileAttributesW(done_stamp) != INVALID_FILE_ATTRIBUTES)
+             && verify_file_sha256(py_dll, G2_PYDLL_SHA)
+             && verify_file_sha256(py_zip, G2_PYZIP_SHA);
+    if (!rt_ok) {{
+        cleanup_old_runtimes(base_dir, L"{slug}_", L"");
         uint64_t zsize = (uint64_t)(fsize.QuadPart - 20) - off;
         if (extract_overlay(exe_path, off, zsize, xkey, rt_dir)) {{
             HANDLE hSt = CreateFileW(done_stamp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, NULL);
@@ -5059,7 +5811,23 @@ int wmain(int argc, wchar_t **argv) {{
     }}
     g2rt_run_fn run_fn = (g2rt_run_fn)GetProcAddress(hG2, "g2rt_run");
     if (!run_fn) return 6;
-    return run_fn(exe_path, app_dir, rt_dir, argc, argv);
+
+    /* Per-launch HMAC-SHA256 challenge handshake with g2rt.dll */
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    uint64_t seed_buf[4] = {{ (uint64_t)GetTickCount64(), (uint64_t)qpc.QuadPart, (uint64_t)GetCurrentProcessId(), (uint64_t)(uintptr_t)&qpc }};
+    G2Sha256 nctx;
+    uint8_t nfull[32], nonce16[16], hmsg[20], token32[32], sk[32];
+    s256_init(&nctx); s256_update(&nctx, (const uint8_t*)seed_buf, sizeof(seed_buf)); s256_final(&nctx, nfull);
+    memcpy(nonce16, nfull, 16);
+    memcpy(hmsg, nonce16, 16);
+    uint32_t pid = (uint32_t)GetCurrentProcessId();
+    hmsg[16]=(uint8_t)pid; hmsg[17]=(uint8_t)(pid>>8); hmsg[18]=(uint8_t)(pid>>16); hmsg[19]=(uint8_t)(pid>>24);
+    load_signing_key(sk);
+    hmac_sha256(sk, hmsg, 20, token32);
+    SecureZeroMemory(sk, 32);
+
+    return run_fn(exe_path, app_dir, rt_dir, argc, argv, nonce16, token32);
 }}
 """
 	launcher_c_path = work_dir / "_g2rt_launcher.c"
@@ -5070,26 +5838,39 @@ int wmain(int argc, wchar_t **argv) {{
 	res_objs = []
 	if win_opts["icon"]:
 		ico_cand = Path(win_opts["icon"]) if Path(win_opts["icon"]).is_absolute() else (app_root / win_opts["icon"])
-		windres_exe = Path(gcc_bin_dir) / "windres.exe"
-		if ico_cand.is_file() and windres_exe.is_file():
+		if ico_cand.is_file() and rc_exe:
 			rc_file = work_dir / "_g2rt_icon.rc"
-			res_obj = work_dir / "_g2rt_icon.o"
 			rc_file.write_text(f'1 ICON "{ico_cand.resolve().as_posix()}"\n', encoding="utf-8")
-			r_rc = subprocess.run([str(windres_exe), str(rc_file), "-O", "coff", "-o", str(res_obj)], capture_output=True, text=True, env=run_env)
+			if cc_kind == "msvc":
+				res_obj = work_dir / "_g2rt_icon.res"
+				r_rc = subprocess.run([rc_exe, "/nologo", f"/fo{res_obj}", str(rc_file)], capture_output=True, text=True, env=run_env)
+			else:
+				res_obj = work_dir / "_g2rt_icon.o"
+				r_rc = subprocess.run([rc_exe, str(rc_file), "-O", "coff", "-o", str(res_obj)], capture_output=True, text=True, env=run_env)
 			if r_rc.returncode == 0 and res_obj.is_file():
 				res_objs.append(str(res_obj))
 		elif not ico_cand.is_file():
 			print(f"[G2RT] Warning: Icon file not found: {win_opts['icon']}")
-	exe_cmd = [gcc_exe, "-O2", "-s", "-static-libgcc", "-municode", str(launcher_c_path), *res_objs, "-o", str(exe_path)]
-	if is_windowed:
-		exe_cmd.insert(1, "-mwindows")
 
-	print(f"[G2RT] Step 4/5: Building launcher ({exe_base}) and embedding runtime...")
+	if cc_kind == "msvc":
+		subsys = "/SUBSYSTEM:WINDOWS" if is_windowed else "/SUBSYSTEM:CONSOLE"
+		exe_cmd = [
+			cc_exe, "/nologo", "/O2", "/MT", "/W0", str(launcher_c_path), *res_objs,
+			f"/Fo:{work_dir}\\_g2rt_launcher.obj", f"/Fe:{exe_path}",
+			"/link", "/OPT:REF", "/OPT:ICF", "/DEBUG:NONE", subsys, "/ENTRY:wmainCRTStartup",
+			"user32.lib", "kernel32.lib",
+		]
+	else:
+		exe_cmd = [cc_exe, "-O2", "-s", "-static-libgcc", "-municode", str(launcher_c_path), *res_objs, "-o", str(exe_path)]
+		if is_windowed:
+			exe_cmd.insert(1, "-mwindows")
+
+	print(f"[G2RT] Step 4/5: Building launcher ({exe_base}) and embedding compressed runtime...")
 	r_exe = subprocess.run(exe_cmd, capture_output=True, text=True, env=run_env)
 	if r_exe.returncode != 0 or not exe_path.is_file():
-		raise RuntimeError(f"G2RT launcher compile failed:\n{r_exe.stderr}")
+		raise RuntimeError(f"G2RT launcher compile failed:\n{r_exe.stderr or r_exe.stdout}")
 
-	# Append XOR-masked rt_payload.zip + 20-byte footer to <name>.exe
+	# Append XOR-masked compressed rt_payload.g2pz + 20-byte footer to <name>.exe
 	offset = exe_path.stat().st_size
 	rhash_u32 = int(rt_hash[:8], 16) & 0xFFFFFFFF
 	xkey_u32 = struct.unpack("<I", os.urandom(4))[0] or 0xA55A3C69
@@ -5135,9 +5916,9 @@ int wmain(int argc, wchar_t **argv) {{
 	shutil.rmtree(work_dir, ignore_errors=True)
 	elapsed = time.time() - t_start
 	print("=" * 60)
-	print(f"[G2RT] Windows build succeeded in {elapsed:.1f}s:")
-	print(f" -> {exe_path.resolve()} (launcher + embedded runtime + built-in updater)")
-	print(f" -> {g2rt_dll_path.resolve()} ({len(compiled_objs) + len(fallback_entries)} modules, signed)")
+	print(f"[G2RT] Windows build succeeded in {elapsed:.1f}s ({cc_kind.upper()}/{opt_tag}):")
+	print(f" -> {exe_path.resolve()} ({exe_path.stat().st_size / (1024 * 1024):.1f} MB, launcher + G2PZ runtime + updater)")
+	print(f" -> {g2rt_dll_path.resolve()} ({g2rt_dll_path.stat().st_size / (1024 * 1024):.1f} MB, {len(compiled_objs)} Cython + {len(fallback_entries)} vault, HMAC-signed)")
 	print("=" * 60)
 	return True
 
@@ -5477,7 +6258,17 @@ def build(PROJECT=None, PROJECT_FULL_NAME=None, args_compile=[], data=[], rename
 
 			print(f"Making libraries for {target_os}...")
 			try:
-				copy_platform_libs("pyaudiogaming", copydir, target_os, cur_arch)
+				desktop_smart = not any(str(a).strip().lower() in ("--no-smart-libs", "--all-libs", "--full-libs") for a in cur_args)
+				desktop_allowed_libs = None
+				if desktop_smart:
+					try:
+						from pyaudiogaming import smart_libs as _smart_libs
+						entry_cand = Path(str(cur_project) if str(cur_project).endswith(".py") else f"{cur_project}.py").resolve()
+						if entry_cand.is_file():
+							desktop_allowed_libs = _smart_libs.resolve_needed_libs(entry_cand, data=cur_data, target_os=target_os, arch=cur_arch)
+					except Exception as _sl_err:
+						print(f"[Compile] SmartLibs fallback (copying full lib/): {_sl_err}")
+				copy_platform_libs("pyaudiogaming", copydir, target_os, cur_arch, allowed_libs=desktop_allowed_libs)
 				if cur_data:
 					for elem in cur_data:
 						if os.path.exists(elem):
@@ -5516,8 +6307,18 @@ def build(PROJECT=None, PROJECT_FULL_NAME=None, args_compile=[], data=[], rename
 			)
 			if outer_workers > 1:
 				with _pyag_worker.TaskPool(mode="thread", max_workers=outer_workers) as pool:
+					# Windows G2RT is CPU-bound (Cython + C compile) while other OS G2RT targets finish in seconds;
+					# keep full worker budget for Windows so multi-platform builds never throttle Windows to 1 thread.
 					handles = [
-						(j, pool.submit(_execute_one_job, j, inner_workers, tag=f"{j['target_os']}.{j['match_arch'] or 'auto'}"))
+						(
+							j,
+							pool.submit(
+								_execute_one_job,
+								j,
+								None if j["target_os"] == "windows" else inner_workers,
+								tag=f"{j['target_os']}.{j['match_arch'] or 'auto'}",
+							),
+						)
 						for j in parallel_safe
 					]
 					errors = []
@@ -5761,7 +6562,7 @@ def _parse_config_file(config_file):
 
 
 def work(config_file):
-	# Nếu đang ở trong tiến trình con của BeeWare/Android build thì thoát êm ngay, không báo lỗi build.txt
+	# Exit silently without complaining about build.txt when inside a BeeWare/Android child process
 	if os.environ.get("PYAG_BUILDING_ANDROID") == "1" or os.environ.get("PYAG_BUILDING_BEEWARE") == "1" or "briefcase" in " ".join(sys.argv).lower():
 		return
 
@@ -5812,7 +6613,7 @@ if __name__ == "__main__":
 
 	user_input = sys.argv[1].strip()
 
-	# Chặn các lệnh của Briefcase nếu bị gọi nhầm vào compile.py
+	# Intercept Briefcase subcommands if mistakenly routed into compile.py
 	briefcase_subcommands = {"new", "dev", "upgrade", "update", "open", "build", "run", "package", "publish", "log", "--version", "-V", "--help", "-h"}
 	if user_input.lower() in briefcase_subcommands:
 		sys.exit(0)

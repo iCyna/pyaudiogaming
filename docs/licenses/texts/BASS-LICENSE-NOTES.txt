@@ -1,0 +1,42 @@
+BASS AUDIO LIBRARY & ADD-ONS — LICENSING NOTES
+===============================================
+
+Applies to bundled binaries in `pyaudiogaming/lib/`:
+- Core:        bass (bass.dll / libbass.so / libbass.dylib)
+- Official:    bassenc, bassenc_flac, bassenc_mp3, bassenc_ogg, bassenc_opus,
+               bassflac, bassloud, bassmidi, bassmix, bassopus, basswasapi,
+               basswma, tags
+- Third-party: bass_fx (JOBnik!), bass_aac / bass_alac / bass_mpc (MaresWEB),
+               bass_vst (Björn Petersen), bass_ssl (Un4seen + OpenSSL)
+
+OFFICIAL TERMS (SUMMARY)
+------------------------
+1. Non-Commercial Use (FREE):
+   BASS is free for non-commercial use. You may use it in free software where
+   you receive no money or other compensation directly or indirectly (including
+   no ads, no paid DLC, no paywalls, and no paid subscriptions).
+
+2. Commercial / Shareware / Monetized Use (LICENSE REQUIRED):
+   If you charge money for your product, accept paid upgrades, display ads,
+   or use BASS in a commercial organization/product, you MUST purchase a valid
+   BASS license directly from Un4seen Developments Ltd. before distribution.
+   - Official licensing & pricing: https://www.un4seen.com/bass.html#license
+   - Licenses are granted per platform (Windows, macOS, Linux, Android, iOS)
+     or via multi-platform bundles.
+   - Official Un4seen add-ons (bassmix, bassflac, bassopus, bassenc*, bassmidi,
+     basswasapi, basswma, bassloud, etc.) are covered by your BASS license;
+     check individual add-on documentation on un4seen.com for any exceptions.
+
+3. Third-Party Add-on Notes:
+   - BASS_FX (JOBnik!): Freeware; requires credit in your application/docs.
+     Website: https://www.jobnik.org/
+   - BASS_SSL: Uses OpenSSL (Apache License 2.0, see APACHE-2.0.txt).
+   - BASS_VST: Licensed by Björn Petersen (freeware / open-source wrapper).
+   - BASS_HRTF (pyaudiogaming/include/bass_hrtf.c): Authored as part of
+     PyAudioGaming, linking BASS to Steam Audio (Apache License 2.0).
+
+4. Redistribution Restriction:
+   PyAudioGaming bundles BASS binaries solely to enable out-of-the-box
+   development and non-commercial testing. PyAudioGaming does NOT grant you a
+   commercial BASS license. Each commercial developer/publisher is solely
+   responsible for obtaining their own BASS license from Un4seen Developments.

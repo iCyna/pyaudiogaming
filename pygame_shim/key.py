@@ -78,6 +78,7 @@ _NAME_TO_CODE = {
     "left gui": _L.K_LGUI,
     "right gui": _L.K_RGUI,
     "menu": _L.K_MENU,
+    "application": _L.K_APPLICATION,
     "numlock": _L.K_NUMLOCK,
     "num lock": _L.K_NUMLOCK,
     "kp_divide": _L.K_KP_DIVIDE,
@@ -172,18 +173,30 @@ def name(code):
 
 
 def start_text_input():
-    from . import _android_bridge, _ios_bridge
+    from . import _sdl2_bridge, _android_bridge, _ios_bridge
+    if _sdl2_bridge.is_desktop_os():
+        _sdl2_bridge.start_text_input()
+        return
     _android_bridge.show_keyboard()
     _ios_bridge.show_keyboard()
 
 
 def stop_text_input():
-    from . import _android_bridge, _ios_bridge
+    from . import _sdl2_bridge, _android_bridge, _ios_bridge
+    if _sdl2_bridge.is_desktop_os():
+        _sdl2_bridge.stop_text_input()
+        return
     _android_bridge.hide_keyboard()
     _ios_bridge.hide_keyboard()
 
 
 def set_text_input_rect(rect=None):
+    from . import _sdl2_bridge
+    if _sdl2_bridge.is_desktop_os() and rect is not None:
+        if hasattr(rect, "x"):
+            _sdl2_bridge.set_text_input_rect(rect.x, rect.y, rect.width, rect.height)
+        elif len(rect) >= 4:
+            _sdl2_bridge.set_text_input_rect(rect[0], rect[1], rect[2], rect[3])
     return None
 
 

@@ -261,11 +261,11 @@ class BASS_BFX_ENV_NODE(ctypes.Structure):
 BASS_FX_BFX_PITCHSHIFT = 0x10015
 class BASS_BFX_PITCHSHIFT(ctypes.Structure):
     _fields_ = [
-        ('fPitchShift', ctypes.c_float),  # Tỉ lệ cao độ (1.0 = gốc)
-        ('fSemitones', ctypes.c_float),   # Bán cung (-60.0 .. +60.0)
-        ('lFFTsize', ctypes.c_int32),      # Kích thước FFT (1024, 2048, 4096...)
+        ('fPitchShift', ctypes.c_float),  # Pitch scale factor (1.0 = original)
+        ('fSemitones', ctypes.c_float),   # Semitones (-60.0 .. +60.0)
+        ('lFFTsize', ctypes.c_int32),      # FFT size (1024, 2048, 4096...)
         ('lOsamp', ctypes.c_int32),        # Overlap (4, 8, 16...)
-        ('lChannel', ctypes.c_int),       # Kênh (BASS_BFX_CHANALL = -1)
+        ('lChannel', ctypes.c_int),       # Channel flags (BASS_BFX_CHANALL = -1)
     ]
 #Volume envelope
 class BASS_BFX_VOLUME_ENV(ctypes.Structure):

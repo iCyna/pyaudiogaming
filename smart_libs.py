@@ -33,6 +33,7 @@ FEATURE_TO_AUDIO_STEMS = {
 	"audio_tags": ("tags",),
 	"audio_wasapi": ("basswasapi",),
 	"audio_ssl": ("bass_ssl",),
+	"window_sdl2": ("SDL2", "SDL2_ttf", "SDL2_gfx"),
 	"codec_flac": ("bassflac",),
 	"codec_opus": ("bassopus",),
 	"codec_aac": ("bass_aac",),
@@ -202,6 +203,15 @@ def analyze_project_features(entry_path, data=(), extra_features=()):
 		if attr_or_name_refs & {"say", "saync", "say3d", "speech3d", "speech", "window", "menu", "form", "message", "auto", "router"}:
 			features.add("speech")
 
+	# 2b. Desktop SDL2 window/UI backend detection (pygame_shim)
+	ui_imports = (
+		"pyaudiogaming.window", "pyaudiogaming.vb", "pyaudiogaming.menu",
+		"pyaudiogaming.key", "pyaudiogaming.kgrab", "pyaudiogaming.input_map",
+		"pyaudiogaming.pygame_shim", "pygame",
+	)
+	if any(any(imp == u or imp.startswith(u + ".") for u in ui_imports) for imp in imported_names):
+		features.add("window_sdl2")
+
 	# 3. Mixer detection
 	if attr_or_name_refs & {"mixer", "mixernode", "set_mixer", "add_mixer", "pybassmix", "bassmix", "bass_mixer_streamcreate"}:
 		features.add("audio_core")
@@ -275,15 +285,39 @@ def _format_native_lib_name(stem, target_os):
 	return f"lib{stem}.so".lower() if not stem.startswith("lib") else f"{stem}.so".lower()
 
 
+def _format_native_lib_names(stem, target_os):
+	"""Return all canonical lowercase native filenames for (stem, target_os), including SONAMEs/framework binaries."""
+	low_os = str(target_os or "windows").strip().lower()
+	low_stem = str(stem or "").strip().lower()
+	primary = _format_native_lib_name(stem, low_os)
+	names = [primary]
+	if low_os == "linux" and low_stem == "sdl2":
+		names.extend(("libsdl2-2.0.so.0", "libsdl2-2.0.so"))
+	elif low_os in ("macos", "darwin") and low_stem == "sdl2":
+		names.extend(("libsdl2-2.0.0.dylib", "sdl2"))
+	elif low_os == "ios":
+		if low_stem == "bass_hrtf":
+			names.append("bass_hrtf.so")
+		elif low_stem == "phonon":
+			names.append("libphonon.a")
+	return tuple(dict.fromkeys(names))
+
+
 def resolve_needed_libs(entry_path, data=(), target_os="windows", arch=None, extra_features=(), verbose=True):
 	"""Return a set of lowercase native library filenames needed for (entry_path, target_os, arch)."""
 	features = analyze_project_features(entry_path, data=data, extra_features=extra_features)
 	needed = set()
 	low_os = str(target_os or "windows").strip().lower()
+	if low_os == "darwin":
+		low_os = "macos"
+
+	# Mobile platforms use native Java/UIKit bridges instead of desktop SDL2
+	if low_os in ("android", "ios"):
+		features.discard("window_sdl2")
 
 	for feat in features:
 		for stem in FEATURE_TO_AUDIO_STEMS.get(feat, ()):
-			needed.add(_format_native_lib_name(stem, low_os))
+			needed.update(_format_native_lib_names(stem, low_os))
 
 	if low_os == "windows" and "speech" in features:
 		is_x86 = str(arch or "").strip().lower() in ("x86", "32", "win32", "i386", "i686")
@@ -407,6 +441,11 @@ def resolve_needed_site_packages(entry_path, site_dir, pyag_root, force_include=
 		"sphinx", "docutils", "cookiecutter", "git", "dmgbuild", "toga",
 		"lief", "pygments",
 	})
+	# Desktop defaults to built-in pyaudiogaming.pygame_shim + bundled SDL2 DLLs (~3.3 MB);
+	# skip 21+ MB upstream pygame unless explicitly force-included (-h pygame) or PYAG_BACKEND=pygame.
+	force_inc_check = {str(inc).strip().lower() for inc in (force_include or ()) if inc}
+	if not (force_inc_check & {"pygame", "pygame_ce"}) and os.environ.get("PYAG_BACKEND", "shim").strip().lower() != "pygame":
+		exclude_low.update({"pygame", "pygame.libs"})
 	# Heavy optional ecosystems (e.g. pygame.surfarray -> numpy -> scipy/numba/llvmlite):
 	# ONLY include if directly imported by USER code (not via transitive optional imports in site-packages) or force_include.
 	user_direct_mods = set()

@@ -1,6 +1,11 @@
+# Core cross-platform runtime dependencies for PyAudioGaming
+# Desktop uses built-in pygame_shim + bundled SDL2 binaries by default
+# (install pygame>=2.0 only if opting out via PYAG_BACKEND=pygame).
 pycryptodome
-cryptography
-pygame>=2.0
+polib
+
+# OS-specific runtime dependencies
 pywin32; sys_platform == "win32"
 appscript; sys_platform == "darwin"
+rubicon-objc; sys_platform == "ios"
 plyer; sys_platform == "android" or sys_platform == "ios"

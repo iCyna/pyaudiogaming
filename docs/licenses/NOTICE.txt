@@ -1,0 +1,80 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+============================================
+
+This application is built with PyAudioGaming and incorporates or dynamically links
+the following third-party software components. Each component is governed by its
+respective license. Full license texts are located in the accompanying `texts/`
+directory.
+
+--------------------------------------------------------------------------------
+1. Steam Audio (phonon)
+--------------------------------------------------------------------------------
+Copyright (c) Valve Corporation. All rights reserved.
+Licensed under the Apache License, Version 2.0 (see texts/APACHE-2.0.txt).
+Website: https://valvesoftware.github.io/steam-audio/
+
+--------------------------------------------------------------------------------
+2. Simple DirectMedia Layer (SDL2), SDL2_ttf, and SDL2_gfx
+--------------------------------------------------------------------------------
+SDL2 and SDL2_ttf:
+Copyright (C) 1997-2024 Sam Lantinga <slouken@libsdl.org>
+Licensed under the zlib License (see texts/ZLIB.txt).
+Website: https://www.libsdl.org/
+
+SDL2_gfx:
+Copyright (C) 2012-2014 Andreas Schiffler
+Licensed under the zlib License (see texts/ZLIB.txt).
+
+FreeType (bundled within SDL2_ttf):
+Portions of this software are copyright (C) The FreeType Project (www.freetype.org).
+All rights reserved.
+Licensed under the FreeType License (see texts/FTL.txt).
+
+HarfBuzz (bundled within SDL2_ttf):
+Copyright (C) HarfBuzz Contributors.
+Licensed under the MIT License (see texts/MIT.txt).
+
+--------------------------------------------------------------------------------
+3. BASS Audio Library & Add-ons (when bundled)
+--------------------------------------------------------------------------------
+BASS Audio Library and official add-ons are Copyright (c) 1999-2025 Un4seen
+Developments Ltd. All rights reserved.
+Website: https://www.un4seen.com/
+BASS_FX: Copyright (c) 2002-2025 JOBnik!
+BASS_AAC / BASS_ALAC / BASS_MPC: Copyright (c) MaresWEB.
+BASS_VST: Copyright (c) Björn Petersen Software Design and Development.
+BASS_SSL uses OpenSSL (Apache License 2.0).
+NOTE: BASS is free for non-commercial use. Commercial/monetized distribution
+requires a valid commercial license from Un4seen Developments Ltd.
+(see texts/BASS-LICENSE-NOTES.txt).
+
+--------------------------------------------------------------------------------
+4. NVDA Controller Client (Windows)
+--------------------------------------------------------------------------------
+nvdaControllerClient32.dll / nvdaControllerClient64.dll
+Copyright (C) NV Access Limited.
+Licensed under the GNU Lesser General Public License, Version 2.1 (see texts/LGPL-2.1.txt).
+Website: https://www.nvaccess.org/
+
+--------------------------------------------------------------------------------
+5. Screen Reader Interoperability Client Libraries (Windows)
+--------------------------------------------------------------------------------
+- System Access API (SAAPI32.dll, SAAPI64.dll) — Serotek Corporation / Pneuma Solutions
+- Dolphin ScreenReader API (dolapi.dll) — Dolphin Computer Access Ltd.
+- PC-Talker API (PCTKUSR.dll, PCTKUSR64.dll) — Kochi System Development
+- Zhengdu Screen Reader API (ZDSRAPI.dll, ZDSRAPI_x64.dll) — Zhengdu Technology
+(see texts/SCREENREADER-SDKS.txt)
+
+--------------------------------------------------------------------------------
+6. Python Runtime Libraries
+--------------------------------------------------------------------------------
+- PyCryptodome: BSD-2-Clause & Public Domain (see texts/BSD-2-CLAUSE.txt)
+- polib: MIT License (see texts/MIT.txt)
+- pywin32 (Windows): Python Software Foundation License 2.0 (see texts/PSF-2.0.txt)
+- appscript (macOS): Public Domain
+- rubicon-objc (iOS): BSD-3-Clause License (see texts/BSD-3-CLAUSE.txt)
+- plyer (Android/iOS): MIT License (see texts/MIT.txt)
+
+Optional GUI Libraries (only if enabled by the application):
+- wxPython (Windows): wxWindows Library License v3.1 (see texts/WXWINDOWS-3.1.txt)
+- PySide6 (Linux/macOS): GNU Lesser General Public License v3.0 (see texts/LGPL-3.0.txt)

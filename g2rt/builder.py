@@ -426,6 +426,20 @@ def build_data_zip(app_root, data_items, out_zip_path):
         except OSError:
             if not cached_zip.is_file():
                 shutil.move(str(tmp_zip), str(cached_zip))
+        # Auto-evict stale data_*.zip caches (keep only the 2 most recent to prevent multi-GB disk bloat)
+        try:
+            all_data_zips = sorted(
+                (p for p in DATA_CACHE_DIR.glob("data_*.zip") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for stale_z in all_data_zips[2:]:
+                try:
+                    stale_z.unlink()
+                except OSError:
+                    pass
+        except Exception:
+            pass
     finally:
         if tmp_zip.exists():
             try:
@@ -579,7 +593,7 @@ def _refresh_chaquopy_app_imy(orig_imy_bytes, vault_key_hex):
 
 def stuff_android(shell_apk, out_apk, app_name, package_id, entry, vault_path, vault_key_hex,
                   version_hash, arch="arm64", data_zip=None, site_dir=None, android_so_map=None,
-                  error_mode=1, keystore_pem=None, extra_libs=()):
+                  error_mode=1, keystore_pem=None, extra_libs=(), allowed_libs=None):
     profile = ARCH_PROFILES[("android", arch)]
     abi = profile["abi"]
     android_so_map = android_so_map or {}
@@ -646,15 +660,27 @@ def stuff_android(shell_apk, out_apk, app_name, package_id, entry, vault_path, v
     if sp_zip_bytes:
         entries.append(("assets/site_packages.zip", sp_zip_bytes, zipfile.ZIP_STORED))
 
-    # Inject per-arch BASS / Steam Audio / Tags libs AT BUILD TIME
+    # Inject per-arch BASS / Steam Audio / Tags libs AT BUILD TIME (filtered by SmartLibs when active)
     existing_arcnames = {e[0] for e in entries}
+    allow_set = {str(x).lower() for x in allowed_libs} if allowed_libs is not None else None
     android_lib_dir = ROOT / "lib" / profile["lib_dir"]
     if android_lib_dir.is_dir():
+        bundled_cnt, skipped_cnt, saved_bytes = 0, 0, 0
         for so in sorted(android_lib_dir.glob("*.so")):
+            if allow_set is not None and so.name.lower() not in allow_set:
+                skipped_cnt += 1
+                try:
+                    saved_bytes += so.stat().st_size
+                except OSError:
+                    pass
+                continue
             arc = f"lib/{abi}/{so.name}"
             if arc not in existing_arcnames:
                 entries.append((arc, so.read_bytes(), zipfile.ZIP_STORED))
                 existing_arcnames.add(arc)
+                bundled_cnt += 1
+        if allow_set is not None:
+            print(f"[SmartLibs] Bundled {bundled_cnt}/{bundled_cnt + skipped_cnt} native libs for android/{arch} (skipped {skipped_cnt}, saved {saved_bytes / (1024 * 1024):.1f} MB).")
 
     for _mod, (mapped_so, so_path) in android_so_map.items():
         arc = f"lib/{abi}/{mapped_so}"
@@ -681,7 +707,7 @@ def stuff_android(shell_apk, out_apk, app_name, package_id, entry, vault_path, v
 
 
 def stuff_linux(shell_tar, out_tar, app_name, entry, vault_path, vault_key_hex,
-                version_hash, arch="x64", data_zip=None, site_dir=None, error_mode=1, extra_libs=()):
+                version_hash, arch="x64", data_zip=None, site_dir=None, error_mode=1, extra_libs=(), allowed_libs=None):
     profile = ARCH_PROFILES[("linux", arch)]
     meta = {
         "entry": entry,
@@ -733,11 +759,26 @@ def stuff_linux(shell_tar, out_tar, app_name, entry, vault_path, vault_key_hex,
             _add_bytes("app/site_packages.zip", sp_zip_bytes, mode=0o644)
 
         linux_lib_dir = ROOT / "lib" / profile["lib_dir"]
+        allow_set = {str(x).lower() for x in allowed_libs} if allowed_libs is not None else None
         added_libs = set()
         if linux_lib_dir.is_dir():
-            for so in sorted(linux_lib_dir.glob("*.so")):
+            bundled_cnt, skipped_cnt, saved_bytes = 0, 0, 0
+            for so in sorted(linux_lib_dir.iterdir()):
+                low_n = so.name.lower()
+                if not so.is_file() or not (low_n.endswith(".so") or ".so." in low_n):
+                    continue
+                if allow_set is not None and low_n not in allow_set:
+                    skipped_cnt += 1
+                    try:
+                        saved_bytes += so.stat().st_size
+                    except OSError:
+                        pass
+                    continue
                 _add_bytes(f"lib/{so.name}", so.read_bytes(), mode=0o755)
                 added_libs.add(so.name)
+                bundled_cnt += 1
+            if allow_set is not None:
+                print(f"[SmartLibs] Bundled {bundled_cnt}/{bundled_cnt + skipped_cnt} native libs for linux/{arch} (skipped {skipped_cnt}, saved {saved_bytes / (1024 * 1024):.1f} MB).")
         for item in (extra_libs or ()):
             extra_so, out_name = item if isinstance(item, tuple) else (Path(item), Path(item).name)
             extra_so = Path(extra_so)
@@ -749,7 +790,7 @@ def stuff_linux(shell_tar, out_tar, app_name, entry, vault_path, vault_key_hex,
 
 
 def stuff_macos(shell_zip, out_zip, app_name, bundle_id, entry, vault_path, vault_key_hex,
-                version_hash, arch="arm64", data_zip=None, site_dir=None, error_mode=1, extra_libs=()):
+                version_hash, arch="arm64", data_zip=None, site_dir=None, error_mode=1, extra_libs=(), allowed_libs=None):
     profile = ARCH_PROFILES[("macos", arch)]
     meta = {
         "entry": entry,
@@ -805,14 +846,37 @@ def stuff_macos(shell_zip, out_zip, app_name, bundle_id, entry, vault_path, vaul
             _write_app_file("site_packages.zip", sp_zip_bytes, zipfile.ZIP_STORED)
 
         mac_lib_dir = ROOT / "lib" / profile["lib_dir"]
+        allow_set = {str(x).lower() for x in allowed_libs} if allowed_libs is not None else None
         added_mac = set()
         if mac_lib_dir.is_dir():
+            bundled_cnt, skipped_cnt, saved_bytes = 0, 0, 0
             for dylib in sorted(mac_lib_dir.glob("*.dylib")):
+                if allow_set is not None and dylib.name.lower() not in allow_set:
+                    skipped_cnt += 1
+                    try:
+                        saved_bytes += dylib.stat().st_size
+                    except OSError:
+                        pass
+                    continue
                 zi = zipfile.ZipInfo(f"{safe_app_bundle}/Contents/Frameworks/{dylib.name}")
                 zi.external_attr = 0o755 << 16
                 zi.compress_type = zipfile.ZIP_DEFLATED
                 zout.writestr(zi, dylib.read_bytes())
                 added_mac.add(dylib.name)
+                bundled_cnt += 1
+            # Include bundled SDL2.framework when window_sdl2 is needed (or SmartLibs disabled)
+            sdl_fw = mac_lib_dir / "Frameworks" / "SDL2.framework"
+            if sdl_fw.is_dir() and (allow_set is None or ("sdl2" in allow_set or "libsdl2.dylib" in allow_set)):
+                for fw_file in sorted(sdl_fw.rglob("*")):
+                    if fw_file.is_file():
+                        rel_fw = fw_file.relative_to(mac_lib_dir / "Frameworks").as_posix()
+                        zi = zipfile.ZipInfo(f"{safe_app_bundle}/Contents/Frameworks/{rel_fw}")
+                        zi.external_attr = 0o755 << 16
+                        zi.compress_type = zipfile.ZIP_DEFLATED
+                        zout.writestr(zi, fw_file.read_bytes())
+                bundled_cnt += 1
+            if allow_set is not None:
+                print(f"[SmartLibs] Bundled {bundled_cnt}/{bundled_cnt + skipped_cnt} native libs for macos/{arch} (skipped {skipped_cnt}, saved {saved_bytes / (1024 * 1024):.1f} MB).")
         for item in (extra_libs or ()):
             extra_dylib, out_name = item if isinstance(item, tuple) else (Path(item), Path(item).name)
             extra_dylib = Path(extra_dylib)
@@ -827,7 +891,7 @@ def stuff_macos(shell_zip, out_zip, app_name, bundle_id, entry, vault_path, vaul
 
 
 def stuff_ios(shell_ipa, out_ipa, app_name, bundle_id, entry, vault_path, vault_key_hex,
-              version_hash, arch="arm64", data_zip=None, site_dir=None, error_mode=1, extra_libs=()):
+              version_hash, arch="arm64", data_zip=None, site_dir=None, error_mode=1, extra_libs=(), allowed_libs=None):
     profile = ARCH_PROFILES[("ios", arch)]
     meta = {
         "entry": entry,
@@ -883,15 +947,28 @@ def stuff_ios(shell_ipa, out_ipa, app_name, bundle_id, entry, vault_path, vault_
             _write_ios_file("site_packages.zip", sp_zip_bytes, zipfile.ZIP_STORED)
 
         ios_lib_dir = ROOT / "lib" / profile["lib_dir"]
+        allow_set = {str(x).lower() for x in allowed_libs} if allowed_libs is not None else None
         added_ios = set()
         if ios_lib_dir.is_dir():
-            for f in sorted(ios_lib_dir.glob("*.dylib")):
-                if f.is_file():
-                    zi = zipfile.ZipInfo(f"{app_prefix}lib/{f.name}")
-                    zi.external_attr = 0o755 << 16
-                    zi.compress_type = zipfile.ZIP_DEFLATED
-                    zout.writestr(zi, f.read_bytes())
-                    added_ios.add(f.name)
+            bundled_cnt, skipped_cnt, saved_bytes = 0, 0, 0
+            for f in sorted(ios_lib_dir.iterdir()):
+                if not f.is_file() or f.suffix.lower() not in (".dylib", ".so", ".a"):
+                    continue
+                if allow_set is not None and f.name.lower() not in allow_set:
+                    skipped_cnt += 1
+                    try:
+                        saved_bytes += f.stat().st_size
+                    except OSError:
+                        pass
+                    continue
+                zi = zipfile.ZipInfo(f"{app_prefix}lib/{f.name}")
+                zi.external_attr = 0o755 << 16
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zout.writestr(zi, f.read_bytes())
+                added_ios.add(f.name)
+                bundled_cnt += 1
+            if allow_set is not None:
+                print(f"[SmartLibs] Bundled {bundled_cnt}/{bundled_cnt + skipped_cnt} native libs for ios/{arch} (skipped {skipped_cnt}, saved {saved_bytes / (1024 * 1024):.1f} MB).")
         for item in (extra_libs or ()):
             extra_f, out_name = item if isinstance(item, tuple) else (Path(item), Path(item).name)
             extra_f = Path(extra_f)
@@ -1046,6 +1123,7 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
     keystore_pem = None
     no_default_reqs = False
     clean_cache = False
+    smart_libs_enabled = True
     extra_reqs = []
     find_lib_specs = []
     ignore_missing_libs = False
@@ -1078,6 +1156,10 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
             no_default_reqs = True
         elif low in ("-cl", "--clean", "--no-cache"):
             clean_cache = True
+        elif low in ("--no-smart-libs", "--all-libs", "--full-libs"):
+            smart_libs_enabled = False
+        elif low in ("--smart-libs",):
+            smart_libs_enabled = True
         elif low in _IGNORE_MISSING_LIBS_FLAGS:
             ignore_missing_libs = True
         elif low in _FIND_LIBS_FLAGS:
@@ -1125,12 +1207,12 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
         )
         print(f"[G2RT:{norm_os}] Compiled {mod_count} modules ({vault_path.stat().st_size // 1024} KB).")
 
-        # Include core pyaudiogaming dependencies automatically (Android already bundles pycryptodome/cryptography/polib natively in Chaquopy!)
+        # Include core pyaudiogaming dependencies automatically (Android already bundles pycryptodome/polib natively in Chaquopy!)
         if not no_default_reqs:
             default_reqs_by_os = {
                 "android": [],
-                "linux": ["pygame", "pycryptodome", "cryptography", "polib"],
-                "macos": ["pygame", "pycryptodome", "cryptography", "polib"],
+                "linux": ["pycryptodome", "polib"],
+                "macos": ["pycryptodome", "polib"],
                 "ios": ["polib", "rubicon-objc"],
             }
             existing_low = {r.lower().split("==")[0].split(">=")[0] for r in extra_reqs}
@@ -1141,6 +1223,10 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
         print(f"[G2RT:{norm_os}] Step 2/4: Preparing application assets...")
         data_zip, data_hash = build_data_zip(app_root, data, work_dir / "data.zip")
         version_hash = f"{code_hash}_{data_hash}"
+
+        entry_py_path = Path(str(project) if str(project).endswith(".py") else f"{project}.py")
+        if not entry_py_path.is_absolute():
+            entry_py_path = (app_root / entry_py_path).resolve()
 
         def _build_one_arch(cur_arch):
             t0 = time.time()
@@ -1153,6 +1239,16 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
                 site_dir, android_so_map = fetch_cross_wheels(norm_os, cur_arch, extra_reqs, work_dir)
 
             print(f"[G2RT:{norm_os}:{cur_arch}] Step 4/4: Packaging distributable...")
+            allowed_libs = None
+            if smart_libs_enabled and entry_py_path.is_file():
+                try:
+                    from pyaudiogaming import smart_libs as _smart_libs
+                    allowed_libs = _smart_libs.resolve_needed_libs(
+                        entry_py_path, data=data, target_os=norm_os, arch=cur_arch
+                    )
+                except Exception as _sl_err:
+                    print(f"[G2RT:{norm_os}:{cur_arch}] SmartLibs fallback (bundling full lib/): {_sl_err}")
+                    allowed_libs = None
             extra_libs = _discover_g2rt_extra_libs(find_lib_specs, app_root, norm_os, cur_arch, ignore_missing=ignore_missing_libs)
             if extra_libs:
                 names_log = [f"{p.name}->{on}" if p.name != on else on for p, on in extra_libs]
@@ -1165,28 +1261,28 @@ def build_g2rt_target(project, name, target_os, data=(), arch=None, args=(), ren
                     rt_file, out_file, app_name, bundle_id, entry_mod, vault_path, vault_key_hex,
                     version_hash, arch=cur_arch, data_zip=data_zip, site_dir=site_dir,
                     android_so_map=android_so_map, error_mode=error_mode, keystore_pem=keystore_pem,
-                    extra_libs=extra_libs,
+                    extra_libs=extra_libs, allowed_libs=allowed_libs,
                 )
             elif norm_os == "linux":
                 out_file = target_dist / f"{base_out_name}_{suffix}"
                 result = stuff_linux(
                     rt_file, out_file, app_name, entry_mod, vault_path, vault_key_hex,
                     version_hash, arch=cur_arch, data_zip=data_zip, site_dir=site_dir, error_mode=error_mode,
-                    extra_libs=extra_libs,
+                    extra_libs=extra_libs, allowed_libs=allowed_libs,
                 )
             elif norm_os == "macos":
                 out_file = target_dist / f"{base_out_name}_{suffix}"
                 result = stuff_macos(
                     rt_file, out_file, app_name, bundle_id, entry_mod, vault_path, vault_key_hex,
                     version_hash, arch=cur_arch, data_zip=data_zip, site_dir=site_dir, error_mode=error_mode,
-                    extra_libs=extra_libs,
+                    extra_libs=extra_libs, allowed_libs=allowed_libs,
                 )
             elif norm_os == "ios":
                 out_file = target_dist / f"{base_out_name}_{suffix}"
                 result = stuff_ios(
                     rt_file, out_file, app_name, bundle_id, entry_mod, vault_path, vault_key_hex,
                     version_hash, arch=cur_arch, data_zip=data_zip, site_dir=site_dir, error_mode=error_mode,
-                    extra_libs=extra_libs,
+                    extra_libs=extra_libs, allowed_libs=allowed_libs,
                 )
 
             print("=" * 60)

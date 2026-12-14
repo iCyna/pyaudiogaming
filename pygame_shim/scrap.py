@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 # Copyright 2026 belong ihcyna (Labubu) <phucnggo29@gmail.com>.
 # pygame.scrap clipboard shim backed by native OS clipboard.
-# Supports Android and iOS.
+# Supports Windows, Linux, macOS, Android, and iOS.
 
-from . import _android_bridge, _ios_bridge
+from . import _sdl2_bridge, _android_bridge, _ios_bridge
 from . import locals as _L
 
 _INITIALIZED = False
@@ -27,13 +27,20 @@ def put(scrap_type, data):
     else:
         text = str(data)
         _FALLBACK_CLIP = text.encode("utf-8") + b"\x00"
-    if _android_bridge.is_android_java_available():
+    if _sdl2_bridge.is_desktop_os():
+        _sdl2_bridge.set_clipboard_text(text)
+    elif _android_bridge.is_android_java_available():
         _android_bridge.set_clipboard(text)
     elif _ios_bridge.is_ios_available():
         _ios_bridge.set_clipboard(text)
 
 
 def get(scrap_type):
+    if _sdl2_bridge.is_desktop_os():
+        txt = _sdl2_bridge.get_clipboard_text()
+        if txt:
+            return txt.encode("utf-8") + b"\x00"
+        return b""
     if _android_bridge.is_android_java_available():
         txt = _android_bridge.get_clipboard()
         if txt:

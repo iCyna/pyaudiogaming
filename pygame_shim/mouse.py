@@ -33,6 +33,9 @@ def set_visible(value):
     global _VISIBLE
     prev = _VISIBLE
     _VISIBLE = bool(value)
+    from . import _sdl2_bridge
+    if _sdl2_bridge.is_desktop_os():
+        _sdl2_bridge.set_cursor_visible(_VISIBLE)
     return prev
 
 

@@ -1,0 +1,44 @@
+WINDOWS SCREEN READER CLIENT DLLs — LICENSING NOTES
+====================================================
+
+PyAudioGaming's `g2access` module communicates with installed Windows screen
+readers using official vendor client libraries located in `pyaudiogaming/lib/`.
+These DLLs are lightweight IPC bridges that only forward speech/braille calls
+to the user's already-installed screen reader.
+
+1. NVDA Controller Client (`nvdaControllerClient32.dll`, `nvdaControllerClient64.dll`)
+   - Vendor:  NV Access Limited (https://www.nvaccess.org/)
+   - License: GNU Lesser General Public License, Version 2.1 (see LGPL-2.1.txt)
+   - Obligation: Keep as separate dynamically loaded DLLs so end users can
+     replace them with newer compatible builds, and include LGPL-2.1.txt.
+
+2. System Access API (`SAAPI32.dll`, `SAAPI64.dll`)
+   - Vendor:  Serotek Corporation / Pneuma Solutions
+   - License: Proprietary Redistributable Client SDK
+   - Purpose: Permits third-party applications to send speech output to
+     System Access when installed on the user's system.
+
+3. Dolphin ScreenReader API (`dolapi.dll`)
+   - Vendor:  Dolphin Computer Access Ltd. (https://yourdolphin.com/)
+   - License: Proprietary Redistributable Client SDK
+   - Purpose: Permits third-party applications to send speech output to
+     Dolphin SuperNova / Hal when installed on the user's system.
+
+4. PC-Talker API (`PCTKUSR.dll`, `PCTKUSR64.dll`)
+   - Vendor:  Kochi System Development (https://www.aok-net.com/)
+   - License: Proprietary Redistributable Client SDK
+   - Purpose: Permits third-party applications to send speech output to
+     PC-Talker (Japanese screen reader) when installed on the user's system.
+
+5. Zhengdu Screen Reader API (`ZDSRAPI.dll`, `ZDSRAPI_x64.dll`)
+   - Vendor:  Zhengdu Technology (争渡科技)
+   - License: Proprietary Redistributable Client SDK
+   - Purpose: Permits third-party applications to send speech output to
+     Zhengdu screen reader (Chinese screen reader) when installed.
+
+NOTE FOR DEVELOPERS:
+- If you do not target users of a specific screen reader (e.g. PC-Talker or
+  ZDSR), you may omit its client DLL from your final build; `g2access` safely
+  skips any missing client DLL at runtime.
+- JAWS, SAPI5, UI Automation, VoiceOver (macOS/iOS), TalkBack (Android), and
+  Speech-Dispatcher (Linux) use native OS/COM APIs and require no bundled DLLs.

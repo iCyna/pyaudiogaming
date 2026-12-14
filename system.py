@@ -3,12 +3,11 @@
 # Platform detection and native shared library path resolver.
 # Supports Windows, Linux, macOS, Android, and iOS.
 
-import platform
 import os
 import sys
 import ctypes
-import ctypes.util
 import struct
+from functools import lru_cache
 
 _DLL_DIR_HANDLES = []
 _REGISTERED_DLL_DIRS = set()
@@ -343,24 +342,36 @@ def get_path(name):
 		return first_existing
 	return os.path.join(embedded_data_path(), "lib", filenames[0])
 
-def get_platform():
-	system = platform.system().lower()
-	machine = platform.machine().lower()
-	result = {
-		"os": "unknown",
-		"arch": machine,
-		"is_emulator": False
-	}
+def _detect_machine_fast():
+	if sys.platform == "win32":
+		arch = os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get("PROCESSOR_ARCHITECTURE")
+		if arch:
+			return arch.lower()
+		return "amd64" if struct.calcsize("P") == 8 else "x86"
+	if hasattr(os, "uname"):
+		try:
+			return os.uname().machine.lower()
+		except Exception:
+			pass
+	import platform as _platform
+	return _platform.machine().lower()
+
+
+@lru_cache(maxsize=1)
+def _get_platform_cached():
+	machine = _detect_machine_fast()
+	os_val = "unknown"
+	is_emu = False
 
 	if sys.platform in ("emscripten", "wasi") or "pyodide" in sys.modules:
-		result["os"] = "web"
+		os_val = "web"
 	elif sys.platform == "ios":
-		result["os"] = "ios"
+		os_val = "ios"
 		if os.environ.get("SIMULATOR_DEVICE_NAME"):
-			result["is_emulator"] = True
-	elif system == "windows":
-		result["os"] = "windows"
-	elif system == "linux":
+			is_emu = True
+	elif sys.platform == "win32":
+		os_val = "windows"
+	elif sys.platform.startswith("linux"):
 		if (
 			"ANDROID_ROOT" in os.environ
 			or "ANDROID_ARGUMENT" in os.environ
@@ -368,19 +379,37 @@ def get_platform():
 			or hasattr(sys, "getandroidapilevel")
 			or "chaquopy" in os.path.abspath(__file__).lower()
 		):
-			result["os"] = "android"
+			os_val = "android"
 			if "generic" in os.environ.get("BUILD_FINGERPRINT", "").lower():
-				result["is_emulator"] = True
+				is_emu = True
 		else:
-			result["os"] = "linux"
-	elif system == "darwin":
+			os_val = "linux"
+	elif sys.platform == "darwin":
 		if os.environ.get("SIMULATOR_DEVICE_NAME"):
-			result["os"] = "ios"
-			result["is_emulator"] = True
+			os_val = "ios"
+			is_emu = True
 		else:
-			result["os"] = "macos"
+			os_val = "macos"
+	else:
+		import platform as _platform
+		sys_name = _platform.system().lower()
+		if sys_name == "windows":
+			os_val = "windows"
+		elif sys_name == "linux":
+			os_val = "linux"
+		elif sys_name == "darwin":
+			os_val = "macos"
 
-	return result
+	return (os_val, machine, is_emu)
+
+
+def get_platform():
+	os_val, machine, is_emu = _get_platform_cached()
+	return {
+		"os": os_val,
+		"arch": machine,
+		"is_emulator": is_emu,
+	}
 
 
 def get_android_activity():
@@ -403,11 +432,19 @@ def get_android_activity():
 		pass
 	return None, None
 
-def get_arch() -> dict:
-	machine = platform.machine().lower()
+@lru_cache(maxsize=1)
+def _get_arch_cached():
+	machine = _detect_machine_fast()
 	is_arm = any(keyword in machine for keyword in ["arm", "aarch64", "v7a", "v8a"])
-	return {"bit": struct.calcsize("P") * 8, "machine": machine, "is arm": is_arm}
+	return (struct.calcsize("P") * 8, machine, is_arm)
 
+
+def get_arch() -> dict:
+	bit, machine, is_arm = _get_arch_cached()
+	return {"bit": bit, "machine": machine, "is arm": is_arm}
+
+
+@lru_cache(maxsize=1)
 def get_arch_dir():
 	arch_dir = None
 	info = get_platform()
@@ -440,6 +477,8 @@ def get_arch_dir():
 			arch_dir = "x64" if bit == 64 else "x86"
 	return arch_dir
 
+
+@lru_cache(maxsize=1)
 def get_ext():
 	os_name = get_platform()["os"].lower()
 	if os_name == "windows":
@@ -482,14 +521,14 @@ def load_dll(name, ot="all", WinDLL=False):
 	# ===== ANDROID / IOS =====
 	if os_name in ("android", "ios"):
 		last_err = None
-		# 1. Nạp trực tiếp từ jniLibs của APK (nơi Android cấp quyền thực thi native)
+		# 1. Load directly from APK jniLibs (where Android grants native execute permission)
 		for fname in filenames:
 			try:
 				return ctypes.CDLL(fname, mode=rtld_mode)
 			except Exception as e:
 				last_err = e
 
-		# 2. Fallback: đường dẫn trực tiếp, PYAG_NATIVE_LIB_DIR và thư mục lib/Frameworks
+		# 2. Fallback: direct paths, PYAG_NATIVE_LIB_DIR, and lib/Frameworks folders
 		for p in candidates:
 			if os.path.isfile(p):
 				try:
@@ -503,7 +542,7 @@ def load_dll(name, ot="all", WinDLL=False):
 	last_error = None
 	for p in candidates:
 		if os.path.isfile(p):
-			# Nếu file là binary của OS/arch khác thì tự động bỏ qua để tìm đúng bản phù hợp
+			# Skip binaries belonging to a different OS/architecture
 			targets = inspect_binary(p)
 			if targets and not binary_matches_target(p, os_name, arch_dir):
 				continue
@@ -512,20 +551,21 @@ def load_dll(name, ot="all", WinDLL=False):
 			except Exception as e:
 				last_error = e
 
-	# Fallback 1: hệ điều hành tự tìm theo PATH / LD_LIBRARY_PATH / DYLD_LIBRARY_PATH / rpath
+	# Fallback 1: let OS resolve via PATH / LD_LIBRARY_PATH / DYLD_LIBRARY_PATH / rpath
 	for fname in filenames:
 		try:
 			return _load_one(fname)
 		except Exception as e:
 			last_error = e
 
-	# Fallback 2: ctypes.util.find_library (thư viện hệ thống / cài ngoài trên Linux, macOS, Windows)
+	# Fallback 2: ctypes.util.find_library (system-installed libraries on Linux, macOS, Windows)
+	import ctypes.util as _ctypes_util
 	raw_base = os.path.basename(os.fspath(name))
 	stem = raw_base[:-len(ext)] if raw_base.lower().endswith(ext) else raw_base
 	stem_candidates = (stem, stem[3:]) if (stem.startswith("lib") and len(stem) > 3) else (stem,)
 	for lib_query in stem_candidates:
 		try:
-			found = ctypes.util.find_library(lib_query)
+			found = _ctypes_util.find_library(lib_query)
 			if found:
 				return _load_one(found)
 		except Exception as e:

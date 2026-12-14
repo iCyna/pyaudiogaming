@@ -36,7 +36,7 @@ ksum = {
 	"jlit": K_DELETE, "delete": K_DELETE, "del": K_DELETE,
 	"lshift": K_LSHIFT,
 	"rshift": K_RSHIFT,
-	"shift": K_LSHIFT, # Mặc định lấy phím shift trái
+	"shift": K_LSHIFT, # Default to left Shift key
 	"lalt": K_LALT,
 	"ralt": K_RALT,
 	"alt": K_LALT,

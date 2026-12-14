@@ -7,11 +7,20 @@ import math
 import sys
 from collections import deque
 import pygame
-from . import buffer, system, key, kgrab
+from . import buffer, system, key
 from .timer import Timer
 
 _sound_pool_mod = None
 _control_mod = None
+_kgrab_mod = None
+
+
+def _get_kgrab(load=True):
+    global _kgrab_mod
+    if _kgrab_mod is None and load:
+        from . import kgrab as _kg
+        _kgrab_mod = _kg
+    return _kgrab_mod
 
 
 def _get_sound_pool():
@@ -109,42 +118,57 @@ class WindowBase:
         self.screen = pygame.display.set_mode((max(1, int(x)), max(1, int(y))), pygame.NOFRAME)
         pygame.display.set_caption(f"{ttl} {vv}" if show_vv else ttl)
         buffer.name_window, buffer.version, buffer.author, buffer.frame = ttl, vv, author, self
-        self._window_id = kgrab.resolve_window_id(None)
-        if self._fullkeyboard and self._window_id:
-            kgrab.set_fullkeyboard(True, window=self._window_id)
+        if self._fullkeyboard:
+            kg = _get_kgrab(load=True)
+            self._window_id = kg.resolve_window_id(None)
+            if self._window_id:
+                kg.set_fullkeyboard(True, window=self._window_id)
+        else:
+            wm = pygame.display.get_wm_info()
+            if isinstance(wm, dict):
+                self._window_id = int(wm.get("window") or wm.get("hwnd") or 0)
         self._focus(bool(pygame.key.get_focused()))
         return True
 
     def set_fullkeyboard(self, enabled=True):
         """Enable or disable OS-level full keyboard grab for this window."""
         self._fullkeyboard = bool(enabled)
-        wid = self._window_id or kgrab.resolve_window_id(None)
+        kg = _get_kgrab(load=self._fullkeyboard)
+        if kg is None:
+            return False
+        wid = self._window_id or kg.resolve_window_id(None)
         if wid:
             self._window_id = wid
-            return kgrab.set_fullkeyboard(self._fullkeyboard, window=wid)
+            return kg.set_fullkeyboard(self._fullkeyboard, window=wid)
         return self._fullkeyboard
 
     def is_fullkeyboard(self, window=None):
         """Return True if full keyboard grab is active for this (or the given) window."""
+        kg = _get_kgrab(load=False)
+        if kg is None:
+            return False
         target = self._window_id if window is None else window
-        return kgrab.is_fullkeyboard(target if target else None)
+        return kg.is_fullkeyboard(target if target else None)
 
     def set_multi_fullkeyboard(self, windows=None, enabled=True):
         """Enable or disable full keyboard grab independently across multiple windows."""
         if windows is None or isinstance(windows, bool):
             flag = bool(enabled) if windows is None else windows
             return self.set_fullkeyboard(flag)
-        result = kgrab.set_multi_fullkeyboard(windows, enabled=enabled)
+        kg = _get_kgrab(load=True)
+        result = kg.set_multi_fullkeyboard(windows, enabled=enabled)
         if self._window_id:
-            self._fullkeyboard = kgrab.is_fullkeyboard(self._window_id)
+            self._fullkeyboard = kg.is_fullkeyboard(self._window_id)
         return result
 
     def set_fullscreen(self, enabled=True):
         """Toggle true edge-to-edge fullscreen and system edge-gesture exclusion (dynamic, non-hardcoded)."""
         self._fullscreen = bool(enabled)
         try:
-            from .pygame_shim import _android_bridge, _ios_bridge
-            if _android_bridge.is_android_java_available():
+            from .pygame_shim import _sdl2_bridge, _android_bridge, _ios_bridge
+            if _sdl2_bridge.is_desktop_os():
+                _sdl2_bridge.set_fullscreen(self._fullscreen)
+            elif _android_bridge.is_android_java_available():
                 _android_bridge.set_fullscreen(self._fullscreen)
             elif _ios_bridge.is_ios_available():
                 _ios_bridge.set_fullscreen(self._fullscreen)
@@ -163,7 +187,9 @@ class WindowBase:
     def _focus(self, focused):
         changed = focused != self._focused
         self._focused = focused
-        kgrab.on_focus_change(focused, window=self._window_id or None)
+        kg = _get_kgrab(load=False)
+        if kg is not None:
+            kg.on_focus_change(focused, window=self._window_id or None)
         import sys as _sys
         sp = _sound_pool_mod or _sys.modules.get("pyaudiogaming.sound_pool")
         if sp is not None:
@@ -189,7 +215,7 @@ class WindowBase:
         return bounds[0] <= x <= bounds[2] and bounds[1] <= y <= bounds[3]
 
     def touchPos(self):
-        """Trả về tọa độ chuẩn hóa (0.0 -> 1.0) của ngón tay đang chạm hoặc chuột."""
+        """Return normalized (0.0 -> 1.0) coordinates of the active touch or mouse cursor."""
         if self.touches:
             first = next(iter(self.touches.values()))
             return first["current"]
@@ -197,12 +223,14 @@ class WindowBase:
         return (self.pos[0] / max(1, w), self.pos[1] / max(1, h))
 
     def in_zone(self, zone, pos=None):
-        """Kiểm tra điểm chạm hiện tại (hoặc pos truyền vào) có nằm trong vùng zone không."""
+        """Return True if the current touch (or given pos) lies inside zone."""
         return self._match_zone(pos or self.touchPos(), zone)
 
     def frameUpdate(self):
         self.clock.tick(self.fp)
-        kgrab.heartbeat()
+        kg = _get_kgrab(load=False)
+        if kg is not None:
+            kg.heartbeat()
         self.previousKeys = self.keys.copy()
         self._pressed.clear(); self._released.clear()
         self._clicks.clear(); self._ups.clear()
@@ -213,9 +241,10 @@ class WindowBase:
         self._long_press_events.clear()
         self.wheel, self._taps, self.pinch, self.turn = (0, 0), 0, 0.0, 0.0
         self.events = pygame.event.get()
-        grabbed_events = kgrab.drain_events()
-        if grabbed_events:
-            self.events.extend(grabbed_events)
+        if kg is not None:
+            grabbed_events = kg.drain_events()
+            if grabbed_events:
+                self.events.extend(grabbed_events)
         pending = deque(self.events)
         frame_released_slides = {}
 
@@ -366,14 +395,14 @@ class WindowBase:
         if not self.touches and self._pending_tap is not None and self._pending_tap["timer"].elapsed >= DOUBLE_TAP_TIMEOUT_MS:
             _flush_pending_tap()
 
-        # Chốt các cú vuốt nhấc tay (swipe / keySlide) kèm số ngón và tọa độ bắt đầu
+        # Commit lift-off swipes (swipe / keySlide) with finger count and start position
         for direction, info in frame_released_slides.items():
             fingers = max(self._gesture_max_fingers, info["count"])
             self._slide_events.append({"dir": direction, "fingers": fingers, "start": info["start"]})
         if not self.touches:
             self._gesture_max_fingers = 0
 
-        # Duy trì trạng thái vuốt giữ (swiping / keySliding) và phát hiện nhấn giữ tại chỗ (long_press)
+        # Track held swipes (swiping / keySliding) and detect stationary long presses
         held_dirs = {}
         allow_held_slide = (self.gesture_mode == "game")
         for touch in self.touches.values():
@@ -396,7 +425,7 @@ class WindowBase:
         for direction, info in held_dirs.items():
             self._sliding_events.append({"dir": direction, "fingers": max(len(self.touches), self._gesture_max_fingers), "start": info["start"]})
 
-        # Xóa bộ đếm lặp của những hướng/số ngón đã nhả tay
+        # Clear repeat timers for swipe directions/finger counts no longer held
         active_keys = {f"swipe_{e['dir']}_{e['fingers']}" for e in (self._sliding_events + self._slide_events)}
         active_keys.update({f"swipe_{d}_None" for d in (self.active_slidings + self.completed_slides)})
         for k in list(self._repeat.keys()):
@@ -414,7 +443,9 @@ class WindowBase:
     def clear_input(self):
         """Discard stale text/key/touch input while preserving quit and focus events."""
         pygame.event.clear([pygame.KEYDOWN, pygame.KEYUP, pygame.TEXTINPUT, pygame.TEXTEDITING, pygame.FINGERDOWN, pygame.FINGERMOTION, pygame.FINGERUP, pygame.MOUSEBUTTONDOWN, pygame.MOUSEBUTTONUP])
-        kgrab.drain_events()
+        kg = _get_kgrab(load=False)
+        if kg is not None:
+            kg.drain_events()
         self.keys.clear()
         self.previousKeys.clear()
         self._pressed.clear(); self._released.clear(); self._repeat.clear()
@@ -471,9 +502,9 @@ class WindowBase:
 
     def tap(self, fingers=None, count=1, zone=None):
         """
-        Kiểm tra cử chỉ chạm màn hình:
-        - Mặc định tap() trả về số lần chạm (tương thích 100% với code cũ).
-        - Có thể lọc theo số ngón (fingers=2), số lần chạm liên tiếp (count=2 cho double-tap), và vùng màn hình (zone="right").
+        Check screen tap gestures:
+        - By default tap() returns the tap count (100% compatible with legacy code).
+        - Optionally filter by finger count (fingers=2), consecutive taps (count=2), and screen zone (zone="right").
         """
         if fingers is None and count == 1 and zone is None:
             return self._taps
@@ -483,7 +514,7 @@ class WindowBase:
         return 0
 
     def double_tap(self, fingers=1, zone=None):
-        """Kiểm tra chạm đúp (chuẩn TalkBack/VoiceOver để kích hoạt)."""
+        """Check for a double-tap (TalkBack/VoiceOver activation gesture)."""
         return bool(self.tap(fingers=fingers, count=2, zone=zone))
 
     def tap_pos(self, fingers=1, count=1, zone=None):
@@ -508,14 +539,14 @@ class WindowBase:
         return None
 
     def long_press(self, fingers=1, zone=None):
-        """Kiểm tra nhấn giữ tại chỗ trên màn hình (không trượt)."""
+        """Check for a stationary long press on the screen."""
         return any(
             (fingers is None or ev["fingers"] == fingers) and self._match_zone(ev["pos"], zone)
             for ev in self._long_press_events
         )
 
     def keySlide(self, direction, fingers=None, zone=None):
-        """Kiểm tra vuốt nhấc tay theo hướng, số ngón tay (fingers) và khu vực (zone)."""
+        """Check for a completed swipe gesture by direction, finger count, and screen zone."""
         d = direction.lower()
         if fingers is None and zone is None:
             return d in self.completed_slides
@@ -528,7 +559,7 @@ class WindowBase:
         return self.keySlide(direction, fingers=fingers, zone=zone)
 
     def keySliding(self, direction, t=0, fingers=None, zone=None):
-        """Kiểm tra vuốt giữ theo hướng, có hẹn giờ mỗi bước t (ms), lọc theo số ngón (fingers) và khu vực (zone)."""
+        """Check for a held swipe gesture with optional repeat interval t (ms), finger count, and zone."""
         d = direction.lower()
         if fingers is None and zone is None:
             down = d in self.active_slidings or d in self.completed_slides
@@ -556,20 +587,20 @@ class WindowBase:
 
     def sym(self, target, action="tap", fingers=1, count=1, pos=(0.5, 0.5), value=0.2):
         """
-        Giả lập phím bấm, chạm nhiều lần (count), chạm/vuốt nhiều ngón (fingers),
-        và chọn vị trí/khu vực trên màn hình (pos có thể là tuple (x, y) hoặc tên zone như "left", "top-right").
+        Simulate key presses, multi-taps (count), multi-finger taps/swipes (fingers),
+        and screen positions/zones (pos can be an (x, y) tuple or zone name like "left", "top-right").
         """
         act = action.lower() if isinstance(action, str) else "tap"
         t_str = target.lower() if isinstance(target, str) else ""
 
-        # Cho phép truyền tên zone (ví dụ pos="left") hoặc tọa độ (x, y)
+        # Allow passing a zone name (e.g. pos="left") or (x, y) coordinates
         if isinstance(pos, str) and pos.lower() in ZONES:
             b = ZONES[pos.lower()]
             sx, sy = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
         else:
             sx, sy = pos
 
-        # 1. Giả lập chạm (Tap: hỗ trợ nhiều ngón `fingers` và chạm nhiều lần `count`)
+        # 1. Simulate Tap (supports multi-finger and multi-count)
         if t_str == "tap":
             cnt = max(1, int(count))
             syn_flag = (cnt == 1)
@@ -580,14 +611,14 @@ class WindowBase:
                     pygame.event.post(pygame.event.Event(pygame.FINGERUP, {"finger_id": f, "x": sx, "y": sy, "dx": 0.0, "dy": 0.0, "synthetic": syn_flag}))
             return True
 
-        # 2. Giả lập Pinch / Turn
+        # 2. Simulate Pinch / Turn
         if t_str in ("pinch", "turn", "rotate"):
             pinched = float(value) if t_str == "pinch" else 0.0
             rotated = float(value) if t_str in ("turn", "rotate") else 0.0
             pygame.event.post(pygame.event.Event(pygame.MULTIGESTURE, {"pinched": pinched, "rotated": rotated, "x": sx, "y": sy, "num_fingers": max(2, int(fingers))}))
             return True
 
-        # 3. Giả lập vuốt 4 hướng với nhiều ngón (fingers) tại vùng (pos)
+        # 3. Simulate 4-way swipe with multiple fingers in a screen zone
         vectors = {"up": (0.0, -0.25), "down": (0.0, 0.25), "left": (-0.25, 0.0), "right": (0.25, 0.0)}
         for prefix in ("swipe_", "slide_"):
             if t_str.startswith(prefix):
@@ -612,7 +643,7 @@ class WindowBase:
                     pygame.event.post(pygame.event.Event(pygame.FINGERUP, {"finger_id": f, "x": ex, "y": ey, "dx": 0.0, "dy": 0.0}))
             return True
 
-        # 4. Giả lập bàn phím
+        # 4. Simulate keyboard input
         code, mask = (target, 0) if isinstance(target, int) else key.chord(str(target))
         if code:
             if act in ("press", "down", "tap"):
@@ -688,18 +719,19 @@ def set_fullkeyboard(enabled=True, window=None):
     """Module-level helper to toggle full keyboard grab for the active or specified window."""
     if window is None and getattr(buffer, "frame", None) is not None and hasattr(buffer.frame, "set_fullkeyboard"):
         return buffer.frame.set_fullkeyboard(enabled)
-    return kgrab.set_fullkeyboard(enabled, window=window)
+    return _get_kgrab(load=True).set_fullkeyboard(enabled, window=window)
 
 
 def is_fullkeyboard(window=None):
     """Module-level helper to query full keyboard grab state for the active or specified window."""
     if window is None and getattr(buffer, "frame", None) is not None and hasattr(buffer.frame, "is_fullkeyboard"):
         return buffer.frame.is_fullkeyboard()
-    return kgrab.is_fullkeyboard(window=window)
+    kg = _get_kgrab(load=False)
+    return kg.is_fullkeyboard(window=window) if kg is not None else False
 
 
 def set_multi_fullkeyboard(windows=None, enabled=True):
     """Module-level helper to configure full keyboard grab across multiple windows."""
     if getattr(buffer, "frame", None) is not None and hasattr(buffer.frame, "set_multi_fullkeyboard"):
         return buffer.frame.set_multi_fullkeyboard(windows, enabled=enabled)
-    return kgrab.set_multi_fullkeyboard(windows, enabled=enabled)
+    return _get_kgrab(load=True).set_multi_fullkeyboard(windows, enabled=enabled)

@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
 # Copyright 2026 belong ihcyna (Labubu) <phucnggo29@gmail.com>.
 # Thread-safe pygame.event queue shim.
-# Supports Android and iOS.
+# Supports Windows, Linux, macOS, Android, and iOS.
 
 from collections import deque
 import threading
+
+from . import _sdl2_bridge
 
 _LOCK = threading.Lock()
 _COND = threading.Condition(_LOCK)
 _QUEUE = deque()
 _NEXT_CUSTOM_TYPE = 32867
+_GRAB = False
 
 
 class Event:
@@ -36,6 +39,19 @@ class Event:
         return f"<Event({self.type} {self.dict})>"
 
 
+def _enqueue_native(ev):
+    if ev is None:
+        return
+    with _COND:
+        _QUEUE.append(ev)
+        _COND.notify_all()
+
+
+def _pump_native():
+    if _sdl2_bridge.is_video_init():
+        _sdl2_bridge.pump_events()
+
+
 def post(ev):
     if ev is None:
         return False
@@ -46,6 +62,7 @@ def post(ev):
 
 
 def get(eventtype=None):
+    _pump_native()
     with _LOCK:
         if eventtype is None:
             items = list(_QUEUE)
@@ -65,6 +82,7 @@ def get(eventtype=None):
 
 
 def poll():
+    _pump_native()
     with _LOCK:
         if _QUEUE:
             return _QUEUE.popleft()
@@ -73,6 +91,7 @@ def poll():
 
 
 def peek(eventtype=None):
+    _pump_native()
     with _LOCK:
         if eventtype is None:
             return bool(_QUEUE)
@@ -81,6 +100,7 @@ def peek(eventtype=None):
 
 
 def clear(eventtype=None):
+    _pump_native()
     with _LOCK:
         if eventtype is None:
             _QUEUE.clear()
@@ -92,15 +112,21 @@ def clear(eventtype=None):
 
 
 def wait(timeout=0):
+    _pump_native()
     ms = int(timeout or 0)
     with _COND:
         if not _QUEUE:
             if ms > 0:
                 _COND.wait(timeout=ms / 1000.0)
             else:
-                _COND.wait()
+                _COND.wait(timeout=0.016 if _sdl2_bridge.is_video_init() else None)
         if _QUEUE:
             return _QUEUE.popleft()
+    if _sdl2_bridge.is_video_init():
+        _pump_native()
+        with _LOCK:
+            if _QUEUE:
+                return _QUEUE.popleft()
     from . import locals as _L
     return Event(_L.NOEVENT)
 
@@ -114,4 +140,18 @@ def custom_type():
 
 
 def pump():
+    _pump_native()
     return None
+
+
+def set_grab(grab):
+    global _GRAB
+    _GRAB = bool(grab)
+    if _sdl2_bridge.is_video_init():
+        _sdl2_bridge.set_grab(_GRAB)
+
+
+def get_grab():
+    if _sdl2_bridge.is_video_init():
+        return _sdl2_bridge.get_grab()
+    return _GRAB

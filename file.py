@@ -5,17 +5,65 @@
 
 import json
 import hashlib
+import hmac
 import pickle
 import os
 import shutil
+import struct
+import time
 import base64
 import io
+
+
+class _CompatFernet:
+	"""Pure pycryptodome Fernet (AES-128-CBC + HMAC-SHA256) 100% wire-compatible with cryptography.fernet."""
+
+	def __init__(self, key):
+		raw = base64.urlsafe_b64decode(key.encode("ascii") if isinstance(key, str) else key)
+		if len(raw) != 32:
+			raise ValueError("Fernet key must be 32 url-safe base64-encoded bytes.")
+		self._signing_key = raw[:16]
+		self._encryption_key = raw[16:]
+
+	def encrypt(self, data: bytes) -> bytes:
+		from Crypto.Cipher import AES
+		from Crypto.Util.Padding import pad
+		if not isinstance(data, (bytes, bytearray)):
+			raise TypeError("data must be bytes.")
+		iv = os.urandom(16)
+		ts = struct.pack(">Q", int(time.time()))
+		ct = AES.new(self._encryption_key, AES.MODE_CBC, iv).encrypt(pad(bytes(data), 16))
+		body = b"\x80" + ts + iv + ct
+		sig = hmac.new(self._signing_key, body, hashlib.sha256).digest()
+		return base64.urlsafe_b64encode(body + sig)
+
+	def decrypt(self, token, ttl=None) -> bytes:
+		from Crypto.Cipher import AES
+		from Crypto.Util.Padding import unpad
+		tok_b = token.encode("ascii") if isinstance(token, str) else bytes(token)
+		raw = base64.urlsafe_b64decode(tok_b)
+		if len(raw) < 73 or raw[0] != 0x80:
+			raise ValueError("Invalid Fernet token.")
+		body, sig = raw[:-32], raw[-32:]
+		expected = hmac.new(self._signing_key, body, hashlib.sha256).digest()
+		if not hmac.compare_digest(sig, expected):
+			raise ValueError("Invalid Fernet token signature.")
+		if ttl is not None:
+			ts = struct.unpack(">Q", body[1:9])[0]
+			if ts + int(ttl) < int(time.time()):
+				raise ValueError("Fernet token expired.")
+		iv = body[9:25]
+		ct = body[25:]
+		if len(ct) % 16 != 0:
+			raise ValueError("Invalid Fernet ciphertext length.")
+		return unpad(AES.new(self._encryption_key, AES.MODE_CBC, iv).decrypt(ct), 16)
+
 
 class File:
 	def __init__(self, password: str, encode: bool = False, aes: bool = False):
 		self.key = self.generate_key(password)
 		self._cipher = None
-		self.aes_key = hashlib.sha256(password.encode()).digest()  # Tạo khóa AES từ khóa Fernet
+		self.aes_key = hashlib.sha256(password.encode()).digest()  # Derive AES key from password
 		self.file_obj = None
 		self.encode = encode
 		self.aes = aes
@@ -29,31 +77,35 @@ class File:
 	@staticmethod
 	def generate_key(password: str) -> bytes:
 		"""
-		Tạo key từ mật khẩu bằng cách băm SHA-256.
+		Derive a Fernet key from the password using SHA-256.
 		"""
 		return base64.urlsafe_b64encode(hashlib.sha256(password.encode()).digest())
 
 	@staticmethod
 	def dokey(key: bytes):
 		"""
-		Tạo đối tượng Fernet từ key.
+		Create a Fernet cipher from key (prefers pycryptodome to avoid the 10 MB cryptography package).
 		"""
-		from cryptography.fernet import Fernet
-		return Fernet(key)
+		try:
+			import Crypto.Cipher.AES  # noqa: F401
+			return _CompatFernet(key)
+		except ImportError:
+			import importlib
+			return importlib.import_module("cryptography.fernet").Fernet(key)
 	def aes_encrypt(self, data: bytes) -> bytes:
 		"""
-		Mã hóa dữ liệu bằng AES.
+		Encrypt data with AES-CBC.
 		"""
 		from Crypto.Cipher import AES
 		from Crypto.Util.Padding import pad
 		iv = os.urandom(16)
 		cipher = AES.new(self.aes_key, AES.MODE_CBC, iv)
 		encrypted_data = cipher.encrypt(pad(data, AES.block_size))
-		return iv + encrypted_data  # Ghép IV với dữ liệu đã mã hóa
+		return iv + encrypted_data  # Prepend IV to encrypted payload
 
 	def aes_decrypt(self, data: bytes) -> bytes:
 		"""
-		Giải mã dữ liệu bằng AES.
+		Decrypt data with AES-CBC.
 		"""
 		from Crypto.Cipher import AES
 		from Crypto.Util.Padding import unpad
@@ -79,7 +131,7 @@ class File:
 
 		if self.encode:
 			data = self.cipher.encrypt(data.encode('utf-8'))
-			if self.aes: data = self.aes_encrypt(data)  # Mã hóa thêm bằng AES
+			if self.aes: data = self.aes_encrypt(data)  # Apply extra AES layer
 		with open(file_path, mode) as file:
 			file.write(data)
 

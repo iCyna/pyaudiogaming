@@ -1,0 +1,26 @@
+# PyAudioGaming — Ready-to-Build Starter Config
+# Change `project` to demo1_basic, demo2_game, or demo3_hrtf and run:
+#   python -m pyaudiogaming.compile build.txt
+
+project = demo2_game
+project_full_name = PyAudioGaming_Demo
+rename_file = demo
+data = [assets]
+mode = g2rt
+packet = false
+error_mode = 1
+use_g2rt_tk = true
+
+# Target any combination of: windows, android, linux, macos, ios
+platform = [windows]
+
+# Per-OS chip architecture overrides
+arch&[windows] = x64
+arch&[android] = arm64-v8a
+arch&[linux] = x64
+arch&[macos] = arm64
+arch&[ios] = arm64
+
+# Optional per-OS flags
+args_compile = [--package-id=com.pyaudiogaming.demo]
+#args_compile&[windows] = ["--noconsole"]

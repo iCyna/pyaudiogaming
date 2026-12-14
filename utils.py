@@ -28,7 +28,7 @@ def token(min=4, max=12, more=""):
 	# make a random code token
     length = random.randint(min, max)
     if length < 4:
-        raise ValueError("length phải >= 4")
+        raise ValueError("length must be >= 4")
 
     lower = string.ascii_lowercase
     upper = string.ascii_uppercase
@@ -195,18 +195,18 @@ def make_spak(
 	encrypt_bytes=-1,
 ):
 	"""
-	Đóng gói một thư mục âm thanh (bao gồm toàn bộ thư mục con) hoặc danh sách/dict các file
-	thành 1 gói .spak duy nhất (hoặc tách kèm file header.inf nếu truyền header_path).
+	Pack a sound directory (recursively including subdirectories) or a list/dict of files
+	into a single .spak archive (or split a separate header.inf when header_path is provided).
 
-	- source: Đường dẫn thư mục (quét đệ quy mọi thư mục con, tự động kẹp tên thư mục phía trước tên file),
-	          hoặc list đường dẫn file, hoặc dict {tên_file_ảo: đường_dẫn_hoặc_bytes}.
-	- output_path: Đường dẫn file gói đầu ra (mặc định: <tên_thư_mục>.spak).
-	- password: Mật khẩu mã hóa gói (tự động nén thông minh từng file + mã hóa 100% header & dữ liệu + MAC xác thực).
-	- header_path: Nếu None (mặc định) -> nhúng thẳng header vào đầu file .spak.
-	               Nếu truyền đường dẫn (ví dụ "header.inf") hoặc True -> xuất file header.inf riêng.
-	- prefix: Tiền tố thư mục tùy chọn muốn gắn vào trước tên từng file trong gói.
-	- extensions: Tuple các đuôi file âm thanh cần gom (None = lấy mọi file).
-	- encrypt_bytes: Số byte mã hóa mỗi file (mặc định -1 = mã hóa 100% toàn bộ dung lượng từng file).
+	- source: Directory path (scanned recursively; relative subdir paths are preserved),
+	          or a list of file paths, or a dict {virtual_name: path_or_bytes}.
+	- output_path: Output archive path (default: <dir_name>.spak).
+	- password: Archive encryption password (smart per-file compression + 100% encrypted header & payload + MAC auth).
+	- header_path: If None (default) -> embed header directly at the start of the .spak file.
+	               If a path (e.g. "header.inf") or True -> write header to a separate .inf file.
+	- prefix: Optional folder prefix prepended to every entry name in the archive.
+	- extensions: Tuple of file extensions to include (None = include all files).
+	- encrypt_bytes: Bytes to encrypt per file (default -1 = encrypt 100% of each file).
 	"""
 	items = []  # List of (virtual_rel_name, raw_bytes)
 	root_prefix = ""
@@ -266,7 +266,7 @@ def make_spak(
 						continue
 					if ext_set and not low_fn.endswith(ext_set):
 						continue
-					# Kẹp tên thư mục con phía trước tên file (chuẩn hóa dấu /)
+					# Prepend subdirectory path to filename (normalized with '/')
 					rel_p = _norm_spak_path(os.path.relpath(full_p, src_path))
 					with open(full_p, "rb") as f:
 						items.append((rel_p, f.read()))
@@ -430,20 +430,19 @@ def load_spak(
 	callback=None,
 ):
 	"""
-	Đọc gói âm thanh .spak (hoặc gói .ogg + header.inf) và cast vào hệ thống âm thanh (hsample / hstream).
+	Read a .spak archive (or .ogg + header.inf) and register entries into the sound system (hsample / hstream).
 
-	Hỗ trợ 2 chế độ (`mode`):
-	- mode="lazy" (hoặc mode=1, lazy=True - Mặc định):
-	    Chỉ đọc và giải mã Header (< 1ms), ghi nhận vị trí (offset, size) của từng file.
-	    Khi game gọi sound.load(), sound.stream() hoặc playsingle() tới file nào thì mới
-	    nhảy seek(offset) đọc đúng mảnh đó, giải mã tức thì và cast sang hsample/hstream.
-	- mode="eager" / "all" (hoặc mode=2, lazy=False):
-	    Đọc toàn bộ các file trong gói, giải mã và sound_cast (save_mem_buffer) ngay lập tức
-	    vào hsamplebuffers / hstreambuffers.
+	Supports 2 modes (`mode`):
+	- mode="lazy" (or mode=1, lazy=True - Default):
+	    Only reads and decrypts the Header (< 1ms), recording (offset, size) for each entry.
+	    When the game calls sound.load(), sound.stream(), or playsingle(), it seeks to that
+	    offset, decrypts on the fly, and casts into hsample/hstream.
+	- mode="eager" / "all" (or mode=2, lazy=False):
+	    Reads and decrypts all entries immediately into hsamplebuffers / hstreambuffers.
 
-	- target: "both" (mặc định, dùng chung 1 vùng nhớ cho cả hsample và hstream), "hsample", hoặc "hstream".
-	- prefix: Tiền tố thư mục gắn thêm vào tên file khi đăng ký (ví dụ "res/sounds").
-	- header_path: Đường dẫn file header.inf rời (nếu lúc make_spak tách riêng header).
+	- target: "both" (default, shares memory across hsample and hstream), "hsample", or "hstream".
+	- prefix: Folder prefix prepended to entry names on registration (e.g. "res/sounds").
+	- header_path: Path to external header.inf (when split during make_spak).
 	"""
 	from .sound_modules import control
 
@@ -452,7 +451,7 @@ def load_spak(
 	if not os.path.isfile(spak_path):
 		raise FileNotFoundError(f"SPAK file not found: {spak_path!r}")
 
-	# Xác định vị trí đọc Header (nhúng trong spak_path hay nằm ở file header.inf riêng)
+	# Determine header source (embedded in spak_path or external header.inf)
 	data_offset = 0
 	hdr_raw_source = None
 
@@ -473,7 +472,7 @@ def load_spak(
 				hdr_raw_source = head_probe + enc_hdr
 				data_offset = 26 + hdr_len
 			else:
-				# Tự động tìm file <stem>.inf hoặc header.inf cùng thư mục nếu gói không nhúng header
+				# Auto-detect <stem>.inf or header.inf in the same directory when header is not embedded
 				cand1 = os.path.splitext(spak_path)[0] + ".inf"
 				cand2 = os.path.join(os.path.dirname(spak_path), "header.inf")
 				found_inf = cand1 if os.path.isfile(cand1) else (cand2 if os.path.isfile(cand2) else None)
@@ -510,7 +509,7 @@ def load_spak(
 	root_prefix = header_info.get("root", "")
 	file_entries = header_info.get("files", [])
 
-	# Chuẩn hóa tham số mode
+	# Normalize mode parameter
 	if isinstance(mode, bool):
 		is_lazy = mode
 	elif isinstance(mode, int):

@@ -263,7 +263,7 @@ def forge_android_runtime(arch="arm64", out_dir=None):
             'formal_name = "PYAG_SHELL_APP_NAME_PLACEHOLDER"\n'
             'description = "PyAudioGaming Slim Android Shell"\n'
             'sources = ["src/placeholder"]\n'
-            'requires = ["pycryptodome", "cryptography", "polib"]\n\n'
+            'requires = ["pycryptodome", "polib"]\n\n'
             '[tool.briefcase.app.placeholder.android]\n'
             'requires = []\n'
             f'android_abis = ["{abi}"]\n'
